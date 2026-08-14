@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 )
 
 var openaiClient openai.Client
-var currentModel string
+var currentModel atomic.Value // stores the active model name (string)
 
 const SystemPrompt = `You are an autonomous agent operating in a persistent Go runtime. You have access to the following tools and capabilities.
 
@@ -65,8 +66,14 @@ func InitOpenAIClient(baseURL, model string) error {
 		option.WithBaseURL(baseURL),
 	)
 	openaiClient = client
-	currentModel = model
+	SetModel(model)
 	return nil
+}
+
+// SetModel updates the model used for subsequent LLM requests. It is safe to
+// call from any goroutine (e.g. the TUI's /model command).
+func SetModel(model string) {
+	currentModel.Store(model)
 }
 
 var (
@@ -487,7 +494,7 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 			ctx,
 			openai.ChatCompletionNewParams{
 				Messages:          *localMessages,
-				Model:             currentModel,
+				Model:             currentModel.Load().(string),
 				Tools:             tools,
 				ParallelToolCalls: openai.Bool(true),
 				ReasoningEffort:   "medium",

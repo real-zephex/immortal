@@ -185,8 +185,25 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 
-			if strings.HasPrefix(input, "/") {
+			if strings.HasPrefix(input, "/model") {
+				newModel := strings.TrimSpace(strings.TrimPrefix(input, "/model"))
+				if newModel == "" {
+					m.messages = append(m.messages, fmt.Sprintf("\n%s\n", ErrorMsgStyle.Render("Usage: /model <model-name>")))
+					m.viewport.SetContent(m.renderContent())
+					m.viewport.GotoBottom()
+					m.resize(m.width, m.height)
+					return m, nil
+				}
+				utils.SetModel(newModel)
+				*m.model = newModel
+				m.messages = append(m.messages, fmt.Sprintf("\n%s\n", StatusStyle.Render("Model changed to: "+newModel)))
+				m.viewport.SetContent(m.renderContent())
+				m.viewport.GotoBottom()
+				m.resize(m.width, m.height)
+				return m, nil
+			} else if strings.HasPrefix(input, "/") {
 				switch input {
+				// fmt.Fprintf(&sb, "\n%s\n", AssistantHeaderStyle.Render("✦ STORED MEMORIES"))
 				case "/help":
 					m.messages = append(m.messages, formatHelpMenu())
 					m.viewport.SetContent(m.renderContent())
@@ -210,10 +227,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						content = SubtleStyle.Render("No stored memories found.")
 					} else {
 						var sb strings.Builder
-						sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ STORED MEMORIES") + "\n")
-						sb.WriteString(SubtleStyle.Render("  Use full ID with memory_delete tool\n") + "\n")
+						fmt.Fprintf(&sb, "\n%s\n", AssistantHeaderStyle.Render("✦ STORED MEMORIES"))
+						// sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ STORED MEMORIES") + "\n")
+						// sb.WriteString(SubtleStyle.Render("  Use full ID with memory_delete tool\n") + "\n")
+						fmt.Fprintf(&sb, "\n%s\n", SubtleStyle.Render("  Use full ID with memory_delete tool\n"))
 						for _, r := range records {
-							sb.WriteString("  " + KeyBadgeStyle.Render(r.ID) + " " + r.Content + "\n")
+							// sb.WriteString("  " + KeyBadgeStyle.Render(r.ID) + " " + r.Content + "\n")
+							fmt.Fprintf(&sb, "  %s %s\n", KeyBadgeStyle.Render(r.ID), r.Content)
 						}
 						content = sb.String()
 					}
@@ -251,7 +271,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case "/status":
 					var sb strings.Builder
 					sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ SYSTEM STATUS") + "\n\n")
-					sb.WriteString("  " + KeyBadgeStyle.Render("Model") + "        deepseek-v4-flash\n")
+					sb.WriteString("  " + KeyBadgeStyle.Render("Model") + "        " + *m.model + "\n")
 					sb.WriteString("  " + KeyBadgeStyle.Render("Base URL") + "     https://openrouter.ai/api/v1\n")
 					fmt.Fprintf(&sb, "  %s     %d messages in current session\n", KeyBadgeStyle.Render("Messages"), len(m.messages))
 					tasks := utils.ListLocalTasks()
@@ -549,7 +569,7 @@ func RunTUI(ctx context.Context, cancel context.CancelFunc, db *sql.DB, eventsCh
 	defer cancel()
 
 	ta := textarea.New()
-	ta.Placeholder = fmt.Sprintf("Ask immortal agent - %s something... (Alt+Enter for new line)", *model)
+	ta.Placeholder = "Ask immortal agent something... (Alt+Enter for new line)"
 	ta.Prompt = ""
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 4096
