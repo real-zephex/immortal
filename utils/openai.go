@@ -488,6 +488,7 @@ func OpenAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 
 func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCompletionMessageParamUnion, tools []openai.ChatCompletionToolUnionParam) string {
 	// maxToolIterations := 40
+	convID := GetWebConvID(ctx)
 
 	for {
 		chatCompletion, err := openaiClient.Chat.Completions.New(
@@ -506,6 +507,9 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 			} else {
 				DebugPrint("[ERROR] %v\n", err)
 			}
+			if convID != "" && WebHook != nil {
+				WebHook.Broadcast(Envelope{Type: "error", Content: fmt.Sprintf("%v", err), ConversationID: convID})
+			}
 			return ""
 		}
 
@@ -521,6 +525,9 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 		// Display intermediate content when there are tool calls
 		if IntermediateHook != nil && chatCompletion.Choices[0].Message.Content != "" {
 			IntermediateHook(chatCompletion.Choices[0].Message.Content)
+		}
+		if convID != "" && WebHook != nil && chatCompletion.Choices[0].Message.Content != "" {
+			WebHook.Broadcast(Envelope{Type: "intermediate", Content: chatCompletion.Choices[0].Message.Content, ConversationID: convID})
 		}
 
 		DebugPrint("===Tool Calls===\n")
@@ -544,8 +551,14 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 			if StatusHook != nil {
 				StatusHook(fmt.Sprintf("⚡ %s", summary))
 			}
+			if convID != "" && WebHook != nil {
+				WebHook.Broadcast(Envelope{Type: "status", Content: fmt.Sprintf("⚡ %s", summary), ConversationID: convID})
+			}
 			if PrintHook != nil {
 				PrintHook(fmt.Sprintf("TOOL:%s|||%s|||%s\n", toolName, summary, details))
+			}
+			if convID != "" && WebHook != nil {
+				WebHook.Broadcast(Envelope{Type: "tool_call", Tool: toolName, Summary: summary, Details: details, ConversationID: convID})
 			}
 
 			toolResult, err := ExecuteTool(toolName, toolArguments)

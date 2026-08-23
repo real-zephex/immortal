@@ -49,17 +49,21 @@ type WebServer struct {
 	events  chan<- Event
 	db      *sql.DB
 	Model   string // model name displayed in the UI header
+	manager *WebManager
+	ctx     context.Context
 
 	upgrader websocket.Upgrader
 }
 
 // Envelope is the JSON message sent over the wire.
 type Envelope struct {
-	Type    string `json:"type"`
-	Content string `json:"content,omitempty"`
-	Tool    string `json:"tool,omitempty"`
-	Summary string `json:"summary,omitempty"`
-	Details string `json:"details,omitempty"`
+	Type           string            `json:"type"`
+	Content        string            `json:"content,omitempty"`
+	Tool           string            `json:"tool,omitempty"`
+	Summary        string            `json:"summary,omitempty"`
+	Details        string            `json:"details,omitempty"`
+	ConversationID string            `json:"conversation_id,omitempty"`
+	Conversations  []WebConversation `json:"conversations,omitempty"`
 }
 
 // NewWebServer creates a WebServer that writes user messages into events.
@@ -68,6 +72,7 @@ func NewWebServer(events chan<- Event, db *sql.DB) *WebServer {
 		clients: make(map[*wsClient]bool),
 		events:  events,
 		db:      db,
+		manager: NewWebManager(db),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -76,8 +81,10 @@ func NewWebServer(events chan<- Event, db *sql.DB) *WebServer {
 
 // Start launches the HTTP + WebSocket server and blocks until ctx is cancelled.
 func (ws *WebServer) Start(ctx context.Context) {
+	ws.ctx = ctx
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", ws.handleWebSocket)
+	mux.HandleFunc("/api/conversations", ws.handleConversationsAPI)
 
 	// Serve a small static web UI from memory.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +111,12 @@ func (ws *WebServer) Start(ctx context.Context) {
 	}
 }
 
+func (ws *WebServer) handleConversationsAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	convs, _ := ListWebConversations(ws.db)
+	_ = json.NewEncoder(w).Encode(map[string]any{"conversations": convs})
+}
+
 // SetupHooks wires the global hooks to broadcast to WebSocket clients.
 // This should be called after NewWebServer and before starting the agent loop.
 func (ws *WebServer) SetupHooks() {
@@ -112,56 +125,75 @@ func (ws *WebServer) SetupHooks() {
 	origStatusHook := StatusHook
 	origIntermediateHook := IntermediateHook
 	origResponseHook := ResponseHook
+	WebHook = ws
 
 	PrintHook = func(text string) {
 		// Also call original hook (for TUI if running)
 		if origPrintHook != nil {
 			origPrintHook(text)
 		}
+		if isWebHookSuppressed() {
+			// multi-chat direct broadcast is handled in openai.go via context, skip duplicate
+			return
+		}
+		convID := CurrentWebConversationID
 		// Parse tool call format and broadcast
 		if strings.HasPrefix(text, "TOOL:") {
 			parts := strings.SplitN(text, "|||", 3)
 			if len(parts) == 3 {
 				tool := strings.TrimPrefix(parts[0], "TOOL:")
-				log.Printf("[web] ⚡ tool_call tool=%s summary=%s", tool, parts[1])
+				log.Printf("[web] ⚡ tool_call tool=%s summary=%s conv=%s", tool, parts[1], convID)
 				ws.Broadcast(Envelope{
-					Type:    "tool_call",
-					Tool:    tool,
-					Summary: parts[1],
-					Details: parts[2],
+					Type:           "tool_call",
+					Tool:           tool,
+					Summary:        parts[1],
+					Details:        parts[2],
+					ConversationID: convID,
 				})
 				return
 			}
 		}
-		log.Printf("[web] status: %s", strings.TrimSpace(text))
-		ws.Broadcast(Envelope{Type: "status", Content: text})
+		log.Printf("[web] status: %s conv=%s", strings.TrimSpace(text), convID)
+		ws.Broadcast(Envelope{Type: "status", Content: text, ConversationID: convID})
 	}
 
 	StatusHook = func(status string) {
 		if origStatusHook != nil {
 			origStatusHook(status)
 		}
-		log.Printf("[web] status: %s", status)
-		ws.Broadcast(Envelope{Type: "status", Content: status})
+		if isWebHookSuppressed() {
+			return
+		}
+		convID := CurrentWebConversationID
+		log.Printf("[web] status: %s conv=%s", status, convID)
+		ws.Broadcast(Envelope{Type: "status", Content: status, ConversationID: convID})
 	}
 
 	IntermediateHook = func(text string) {
 		if origIntermediateHook != nil {
 			origIntermediateHook(text)
 		}
-		log.Printf("[web] intermediate: %s", text)
-		ws.Broadcast(Envelope{Type: "intermediate", Content: text})
+		if isWebHookSuppressed() {
+			return
+		}
+		convID := CurrentWebConversationID
+		log.Printf("[web] intermediate: %s conv=%s", text, convID)
+		ws.Broadcast(Envelope{Type: "intermediate", Content: text, ConversationID: convID})
 	}
 
 	ResponseHook = func(text string) {
 		if origResponseHook != nil {
 			origResponseHook(text)
 		}
+		if isWebHookSuppressed() {
+			return
+		}
 		if strings.TrimSpace(text) == "" {
 			return
 		}
-		log.Printf("[web] ✦ assistant reply: %s", text)
-		ws.Broadcast(Envelope{Type: "assistant", Content: text})
+		convID := CurrentWebConversationID
+		log.Printf("[web] ✦ assistant reply: %s conv=%s", text, convID)
+		ws.Broadcast(Envelope{Type: "assistant", Content: text, ConversationID: convID})
 	}
 }
 
@@ -179,8 +211,20 @@ func (ws *WebServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	ws.mu.Unlock()
 	log.Printf("[web] client connected (%d active) from %s", clientCount, r.RemoteAddr)
 
-	// On connect, push the full-conversation history (same DB as TUI).
-	ws.sendHistory(client)
+	// On connect, push the conversation list and ensure at least one conversation exists.
+	go func() {
+		// ensure at least one conversation
+		convs, _ := ListWebConversations(ws.db)
+		if len(convs) == 0 {
+			c, _ := CreateWebConversation(ws.db, "New chat")
+			convs = []WebConversation{c}
+		}
+		ws.sendConversations(client, convs)
+		// send history for the most recent conversation (client will set active)
+		if len(convs) > 0 {
+			ws.sendHistoryForConv(client, convs[0].ID)
+		}
+	}()
 
 	go ws.writePump(client)
 	go ws.readPump(client)
@@ -230,26 +274,136 @@ func (ws *WebServer) readPump(c *wsClient) {
 			continue
 		}
 
-		if env.Type != "chat_message" || strings.TrimSpace(env.Content) == "" {
+		switch env.Type {
+		case "create_conversation":
+			title := strings.TrimSpace(env.Content)
+			if title == "" {
+				title = "New chat"
+			}
+			conv, err := CreateWebConversation(ws.db, title)
+			if err != nil {
+				ws.sendToClient(c, Envelope{Type: "error", Content: err.Error()})
+				continue
+			}
+			ws.BroadcastConversations()
+			ws.sendHistoryForConv(c, conv.ID)
+			// also broadcast created so clients can select it
+			ws.Broadcast(Envelope{Type: "conversation_created", ConversationID: conv.ID, Content: conv.Title})
+
+		case "list_conversations":
+			convs, _ := ListWebConversations(ws.db)
+			ws.sendConversations(c, convs)
+
+		case "select_conversation":
+			convID := strings.TrimSpace(env.ConversationID)
+			if convID == "" {
+				convID = strings.TrimSpace(env.Content)
+			}
+			if convID == "" {
+				continue
+			}
+			ws.sendHistoryForConv(c, convID)
+
+		case "delete_conversation":
+			convID := strings.TrimSpace(env.ConversationID)
+			if convID == "" {
+				convID = strings.TrimSpace(env.Content)
+			}
+			if convID == "" {
+				continue
+			}
+			if err := DeleteWebConversation(ws.db, convID); err != nil {
+				ws.sendToClient(c, Envelope{Type: "error", Content: err.Error()})
+				continue
+			}
+			ws.Broadcast(Envelope{Type: "conversation_deleted", ConversationID: convID})
+			ws.BroadcastConversations()
+			// ensure at least one remains
+			convs, _ := ListWebConversations(ws.db)
+			if len(convs) == 0 {
+				nc, _ := CreateWebConversation(ws.db, "New chat")
+				ws.BroadcastConversations()
+				ws.Broadcast(Envelope{Type: "conversation_created", ConversationID: nc.ID, Content: nc.Title})
+			}
+
+		case "rename_conversation":
+			convID := strings.TrimSpace(env.ConversationID)
+			title := strings.TrimSpace(env.Content)
+			if convID == "" || title == "" {
+				continue
+			}
+			_ = RenameWebConversation(ws.db, convID, title)
+			ws.BroadcastConversations()
+
+		case "chat_message":
+			if strings.TrimSpace(env.Content) == "" || strings.TrimSpace(env.ConversationID) == "" {
+				ws.sendToClient(c, Envelope{Type: "error", Content: "conversation_id and content required"})
+				continue
+			}
+			convID := strings.TrimSpace(env.ConversationID)
+			// verify exists
+			if _, err := GetWebConversation(ws.db, convID); err != nil {
+				ws.sendToClient(c, Envelope{Type: "error", Content: "conversation not found"})
+				continue
+			}
+			log.Printf("[web] ← user message conv=%s: %s", convID, env.Content)
+			ws.Broadcast(Envelope{Type: "user", Content: env.Content, ConversationID: convID})
+			// dispatch to per-conversation manager (parallel across convs, serial within conv)
+			go ws.manager.ProcessMessage(ws.ctx, convID, env.Content)
+
+		default:
 			log.Printf("[web] ignoring ws message type=%q", env.Type)
-			continue
-		}
-
-		log.Printf("[web] ← user message: %s", env.Content)
-
-		// Echo back so the UI can render it in a chat bubble.
-		ws.Broadcast(Envelope{Type: "user", Content: env.Content})
-
-		select {
-		case ws.events <- Event{Type: EventTypeUserMessage, Payload: env.Content}:
-			log.Printf("[web] → dispatched to agent")
-		case <-time.After(2 * time.Second):
-			log.Printf("[web] !! event channel full, dropped user message")
 		}
 	}
 }
 
+func (ws *WebServer) sendHistoryForConv(c *wsClient, convID string) {
+	params := LoadWebMessages(ws.db, convID)
+	env := Envelope{Type: "history", ConversationID: convID}
+	if params != nil && len(params) > 0 {
+		jsonData, _ := json.Marshal(params)
+		env.Content = string(jsonData)
+	}
+	data, _ := json.Marshal(env)
+	select {
+	case c.send <- data:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func (ws *WebServer) sendConversations(c *wsClient, convs []WebConversation) {
+	env := Envelope{Type: "conversations", Conversations: convs}
+	data, _ := json.Marshal(env)
+	select {
+	case c.send <- data:
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func (ws *WebServer) sendToClient(c *wsClient, env Envelope) {
+	data, _ := json.Marshal(env)
+	select {
+	case c.send <- data:
+	default:
+	}
+}
+
+// BroadcastConversations fetches latest list and broadcasts to all clients.
+func (ws *WebServer) BroadcastConversations() {
+	convs, _ := ListWebConversations(ws.db)
+	if convs == nil {
+		convs = []WebConversation{}
+	}
+	ws.Broadcast(Envelope{Type: "conversations", Conversations: convs})
+}
+
 func (ws *WebServer) sendHistory(c *wsClient) {
+	// legacy: send history for most recent web conv
+	convs, _ := ListWebConversations(ws.db)
+	if len(convs) > 0 {
+		ws.sendHistoryForConv(c, convs[0].ID)
+		return
+	}
 	params := LoadConversation(ws.db, wsChannel)
 	env := Envelope{Type: "history"}
 	if params != nil {
@@ -352,6 +506,7 @@ body::after{
 }
 #newChat:hover{background:rgba(255,255,255,.05);border-color:rgba(203,166,247,.4)}
 #newChat svg{color:var(--accent)}
+#convList{display:flex;flex-direction:column;gap:4px;overflow-y:auto;flex:1;min-height:0}
 .sb-label{color:var(--faint);font-size:10.5px;text-transform:uppercase;letter-spacing:.1em;padding:16px 10px 8px}
 .conv{
   display:flex;align-items:center;gap:10px;width:100%;
@@ -366,6 +521,10 @@ body::after{
 .cIcon{flex:0 0 auto;font-size:12px;color:var(--faint)}
 .cName{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cTime{flex:0 0 auto;color:var(--faint);font-size:11px}
+.conv.unread .cName{color:var(--text);font-weight:600}
+.conv.unread{border:1px solid rgba(203,166,247,.25)}
+.conv .del{flex:0 0 auto;color:var(--faint);font-size:12px;padding:2px 6px;border-radius:6px;opacity:.6}
+.conv .del:hover{background:rgba(244,120,148,.12);color:var(--red);opacity:1}
 .sb-foot{margin-top:auto;border-top:1px solid var(--border);padding:10px 4px 0}
 .sb-user{display:flex;align-items:center;gap:10px;padding:6px 6px}
 .sb-user .uAv{
@@ -564,11 +723,7 @@ textarea#inp::placeholder{color:var(--faint)}
         New chat
       </button>
       <div class="sb-label">Conversations</div>
-      <div class="conv active" data-name="Immortal agent">
-        <span class="cIcon">✦</span>
-        <span class="cName">Immortal agent</span>
-        <span class="cTime">now</span>
-      </div>
+      <div id="convList"></div>
       <div class="sb-foot">
         <div class="sb-user">
           <div class="uAv">I</div>
@@ -620,11 +775,18 @@ var sidebar = document.getElementById('sidebar');
 var backdrop = document.getElementById('backdrop');
 var menuBtn = document.getElementById('menuBtn');
 var newChat = document.getElementById('newChat');
-var toolCount = 0;
+var convListEl = document.getElementById('convList');
+var activeConvId = localStorage.getItem('activeConvId') || null;
+var conversations = [];
+var convRows = {}; // convId -> array of row HTML strings
+var convLiveIdx = {}; // convId -> index of streaming row or -1
+var convToolCount = {};
+var convUnread = {};
 var liveEl = null;
 
-function scrollBottom(){ chat.scrollIntoView({block:'end'}); }
+function scrollBottom(){ var msgs=document.getElementById('msgs'); if(msgs) msgs.scrollTop=msgs.scrollHeight; }
 function esc(s){ var d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
+function timeAgo(iso){ try{ var d=new Date(iso); return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}); }catch(_){ return ''; } }
 
 function renderMD(text){
   if(window.marked && window.DOMPurify){
@@ -636,106 +798,231 @@ function renderMD(text){
   }
   return '<div class="plain">'+esc(text)+'</div>';
 }
-
-function addRow(cls, innerHTML){
-  var row = document.createElement('div');
-  row.className = 'row ' + cls;
-  row.innerHTML = innerHTML;
-  chat.appendChild(row);
+function ensureConv(id){
+  if(!convRows[id]){ convRows[id]=[]; convLiveIdx[id]=-1; convToolCount[id]=0; convUnread[id]=false; }
+}
+function isActive(id){ return id===activeConvId; }
+function rebuildActive(){
+  if(!activeConvId) return;
+  ensureConv(activeConvId);
+  chat.innerHTML = convRows[activeConvId].join('');
+  // restore liveEl ref if streaming
+  var idx=convLiveIdx[activeConvId];
+  if(idx>=0){
+    var rows=chat.querySelectorAll('.row');
+    liveEl = rows[idx] || null;
+  } else liveEl=null;
   scrollBottom();
-  return row;
 }
-
-function addUser(content){
-  addRow('user','<div class="u-text">'+esc(content)+'</div>');
-}
-
-function addAssistant(content, streaming){
-  var rendered = renderMD(content);
-  if(liveEl && liveEl.dataset.stream === '1'){
-    liveEl.querySelector('.a-text').innerHTML = rendered;
-    if(!streaming){ liveEl.dataset.stream='0'; liveEl.querySelector('.a-text').classList.remove('streaming'); }
+function pushRow(convId, cls, innerHTML, opts){
+  opts=opts||{};
+  ensureConv(convId);
+  var rowHtml = '<div class="row '+cls+'"'+(opts.attrs||'')+'>'+innerHTML+'</div>';
+  convRows[convId].push(rowHtml);
+  if(isActive(convId)){
+    var row=document.createElement('div');
+    row.className='row '+cls;
+    if(opts.attrs) {
+      // attrs like data-stream
+      var m=opts.attrs.match(/data-\w+="[^"]*"/g);
+      if(m) m.forEach(function(a){ var kv=a.split('='); row.setAttribute(kv[0], kv[1].replace(/"/g,'')); });
+    }
+    row.innerHTML=innerHTML;
+    if(opts.typing) row.dataset.typing='1';
+    if(opts.stream) row.dataset.stream='1';
+    chat.appendChild(row);
     scrollBottom();
-    return liveEl;
+    return row;
   }
-  var row = addRow('assistant',
-    '<div class="avatar">✦</div>'+
-    '<div class="a-text'+(streaming?' streaming':'')+'">'+rendered+'</div>');
-  row.dataset.stream = streaming ? '1' : '0';
-  liveEl = streaming ? row : null;
+  return null;
+}
+function updateLiveRow(convId, rendered, streaming){
+  ensureConv(convId);
+  var idx=convLiveIdx[convId];
+  if(idx>=0 && convRows[convId][idx]){
+    // replace row HTML in cache
+    var newInner = '<div class="avatar">✦</div><div class="a-text'+(streaming?' streaming':'')+'">'+rendered+'</div>';
+    convRows[convId][idx]='<div class="row assistant" data-stream="'+(streaming?'1':'0')+'">'+newInner+'</div>';
+    if(isActive(convId) && liveEl){
+      liveEl.querySelector('.a-text').innerHTML=rendered;
+      liveEl.dataset.stream= streaming?'1':'0';
+      if(!streaming) liveEl.querySelector('.a-text').classList.remove('streaming');
+      scrollBottom();
+      if(!streaming) { convLiveIdx[convId]=-1; liveEl=null; }
+      return liveEl;
+    }
+    if(!streaming) convLiveIdx[convId]=-1;
+    return null;
+  }
+  return null;
+}
+
+function addUserTo(convId, content){
+  var html='<div class="u-text">'+esc(content)+'</div>';
+  var row=pushRow(convId,'user',html);
+  if(!isActive(convId)){ convUnread[convId]=true; renderConvList(); }
   return row;
 }
+function addUser(content){ return addUserTo(activeConvId, content); }
 
-function addStream(content){
-  return addAssistant(content, true);
-}
-
-function addTyping(){
-  var row = addRow('assistant',
-    '<div class="avatar">✦</div>'+
-    '<div class="a-text"><span class="think-label">Thinking</span><span class="dots"><span></span><span></span><span></span></span></div>');
-  row.dataset.typing = '1';
+function addAssistantTo(convId, content, streaming){
+  var rendered=renderMD(content);
+  if(convLiveIdx[convId]>=0){
+    var updated=updateLiveRow(convId, rendered, streaming);
+    if(updated) return updated;
+    // if not active, cache already updated, still need to reset live idx if done
+    if(!streaming) convLiveIdx[convId]=-1;
+    if(isActive(convId)) return updated;
+    // for inactive, if streaming ended, nothing else
+    if(streaming) return null;
+  }
+  var inner='<div class="avatar">✦</div><div class="a-text'+(streaming?' streaming':'')+'">'+rendered+'</div>';
+  var attrs=' data-stream="'+(streaming?'1':'0')+'"';
+  var row=pushRow(convId,'assistant',inner,{attrs:attrs});
+  if(streaming){
+    convLiveIdx[convId]=convRows[convId].length-1;
+    if(isActive(convId)) liveEl=row;
+  }
+  if(!isActive(convId)){ convUnread[convId]=true; renderConvList(); }
   return row;
 }
-function removeTyping(){
-  var t = chat.querySelector('.row[data-typing="1"]');
-  if(t){ t.parentNode.removeChild(t); }
-}
+function addAssistant(content, streaming){ return addAssistantTo(activeConvId, content, streaming); }
+function addStreamTo(convId, content){ return addAssistantTo(convId, content, true); }
+function addStream(content){ return addStreamTo(activeConvId, content); }
 
-function addTool(tool, summary, details){
-  removeTyping();
-  toolCount++;
-  var id = 'tb'+toolCount;
-  var body = details ? '<pre>'+esc(details)+'</pre>' : '<pre>'+esc(summary)+'</pre>';
-  var row = addRow('tool',
-    '<div class="toolBox" id="'+id+'Box">'+
-      '<button class="toolHead" onclick="window.toggleTool(\''+id+'\')">'+
-        '<span class="tIcon">⚡</span>'+
-        '<span class="tName">'+esc(tool)+'</span>'+
-        '<span class="tSum">'+esc(summary)+'</span>'+
-        '<span class="tChev">▼</span>'+
-      '</button>'+
-      '<div class="toolBody" id="'+id+'">'+body+'</div>'+
-    '</div>');
+function addTypingTo(convId){
+  ensureConv(convId);
+  var inner='<div class="avatar">✦</div><div class="a-text"><span class="think-label">Thinking</span><span class="dots"><span></span><span></span><span></span></span></div>';
+  var row=pushRow(convId,'assistant',inner,{typing:true});
+  if(!isActive(convId)){ convUnread[convId]=true; renderConvList(); }
   return row;
 }
-
-function addStatus(content){
-  if(content.charAt(0) === '⚡') return;
-  removeTyping();
-  addRow('status','<div class="s-text">'+esc(content)+'</div>');
+function addTyping(){ return addTypingTo(activeConvId); }
+function removeTypingFrom(convId){
+  ensureConv(convId);
+  // remove last typing row from cache
+  for(var i=convRows[convId].length-1;i>=0;i--){
+    if(convRows[convId][i].indexOf('data-typing')!==-1 || convRows[convId][i].indexOf('Thinking')!==-1){
+      convRows[convId].splice(i,1);
+      break;
+    }
+  }
+  if(isActive(convId)){
+    var t=chat.querySelector('.row[data-typing="1"]');
+    if(t) t.parentNode.removeChild(t);
+    // also fallback query by content
+    if(!t){
+      var rows=chat.querySelectorAll('.row');
+      for(var j=rows.length-1;j>=0;j--){ if(rows[j].innerHTML.indexOf('Thinking')!==-1){ rows[j].parentNode.removeChild(rows[j]); break; } }
+    }
+  }
 }
+function removeTyping(){ return removeTypingFrom(activeConvId); }
+function removeTypingFor(convId){ return removeTypingFrom(convId); }
 
-function addError(content){
-  removeTyping();
-  if(liveEl){ liveEl.dataset.stream='0'; liveEl=null; }
-  addRow('error','<div class="err">✕ '+esc(content)+'</div>');
+function addToolTo(convId, tool, summary, details){
+  removeTypingFrom(convId);
+  ensureConv(convId);
+  convToolCount[convId]++;
+  var id='tb'+convToolCount[convId]+'_'+convId.replace(/[^a-z0-9]/g,'');
+  var body=details ? '<pre>'+esc(details)+'</pre>' : '<pre>'+esc(summary)+'</pre>';
+  var inner='<div class="toolBox" id="'+id+'Box"><button class="toolHead" onclick="window.toggleTool(\''+id+'\')"><span class="tIcon">⚡</span><span class="tName">'+esc(tool)+'</span><span class="tSum">'+esc(summary)+'</span><span class="tChev">▼</span></button><div class="toolBody" id="'+id+'">'+body+'</div></div>';
+  var row=pushRow(convId,'tool',inner);
+  if(!isActive(convId)){ convUnread[convId]=true; renderConvList(); }
+  return row;
 }
+function addTool(tool, summary, details){ return addToolTo(activeConvId, tool, summary, details); }
 
-function renderHistory(params){
+function addStatusTo(convId, content){
+  if(content.charAt(0)==='⚡') return;
+  removeTypingFrom(convId);
+  var inner='<div class="s-text">'+esc(content)+'</div>';
+  pushRow(convId,'status',inner);
+  if(!isActive(convId)){ convUnread[convId]=true; renderConvList(); }
+}
+function addStatus(content){ return addStatusTo(activeConvId, content); }
+
+function addErrorTo(convId, content){
+  removeTypingFrom(convId);
+  if(convLiveIdx[convId]>=0) convLiveIdx[convId]=-1;
+  if(isActive(convId) && liveEl){ liveEl.dataset.stream='0'; liveEl=null; }
+  var inner='<div class="err">✕ '+esc(content)+'</div>';
+  pushRow(convId,'error',inner);
+  if(!isActive(convId)){ convUnread[convId]=true; renderConvList(); }
+}
+function addError(content){ return addErrorTo(activeConvId, content); }
+
+function renderHistoryFor(convId, params){
   if(!Array.isArray(params)) return;
+  ensureConv(convId);
+  convRows[convId]=[];
+  convLiveIdx[convId]=-1;
   for(var i=0;i<params.length;i++){
-    var m = params[i];
-    if(m.role==='user') addUser(m.content || '');
-    else if(m.role==='assistant' && m.content) addAssistant(m.content, false);
+    var m=params[i];
+    if(!m || !m.role) continue;
+    if(m.role==='system') continue;
+    if(m.role==='user') { addUserTo(convId, m.content||''); }
+    else if(m.role==='assistant' && m.content) { addAssistantTo(convId, m.content||'', false); }
+    // tool messages ignored for now (they appear as tool_call events separately)
   }
+  if(isActive(convId)) rebuildActive();
 }
 
+function renderConvList(){
+  if(!convListEl) return;
+  convListEl.innerHTML='';
+  conversations.forEach(function(c){
+    var div=document.createElement('button');
+    div.className='conv'+(c.id===activeConvId?' active':'')+(convUnread[c.id]?' unread':'');
+    div.dataset.id=c.id;
+    var dot = convUnread[c.id] ? ' <span style="width:6px;height:6px;background:#cba6f7;border-radius:50%;display:inline-block;margin-left:4px"></span>' : '';
+    div.innerHTML='<span class="cIcon">✦</span><span class="cName">'+esc(c.title)+'</span><span class="cTime">'+timeAgo(c.updated_at)+'</span>'+dot+'<span class="del" data-del="'+c.id+'" style="margin-left:auto;color:var(--faint);padding:2px 4px">✕</span>';
+    div.addEventListener('click', function(e){ if(e.target.dataset.del) return; setActive(c.id); });
+    convListEl.appendChild(div);
+  });
+  convListEl.querySelectorAll('.del').forEach(function(el){
+    el.addEventListener('click', function(e){
+      e.stopPropagation();
+      var id=el.dataset.del;
+      if(confirm('Delete conversation?')) ws.send(JSON.stringify({type:'delete_conversation', conversation_id:id}));
+    });
+  });
+}
+function setActive(id){
+  if(!id) return;
+  var found=conversations.some(function(c){return c.id===id;});
+  if(!found) return;
+  activeConvId=id;
+  localStorage.setItem('activeConvId', id);
+  convUnread[id]=false;
+  renderConvList();
+  if(convRows[id] && convRows[id].length>0){
+    rebuildActive();
+  } else {
+    chat.innerHTML='';
+    liveEl=null;
+    ws.send(JSON.stringify({type:'select_conversation', conversation_id:id}));
+  }
+  if(window.innerWidth<=820){ sidebar.classList.remove('open'); backdrop.classList.remove('on'); }
+}
+
+var pendingNewChat=false;
 function send(){
-  var val = inp.value;
-  if(!val.trim()) return;
-  ws.send(JSON.stringify({type:'chat_message', content:val}));
+  var val=inp.value;
+  if(!val.trim() || !activeConvId) return;
+  var cid=activeConvId;
+  ws.send(JSON.stringify({type:'chat_message', conversation_id:cid, content:val}));
   inp.value='';
   autosize();
   updateBtn();
-  addTyping();
+  // rendering will happen on server 'user' echo to avoid duplicates across clients
 }
 
 function autosize(){
   inp.style.height = 'auto';
   inp.style.height = Math.min(inp.scrollHeight, 200) + 'px';
 }
-function updateBtn(){ btn.disabled = inp.value.trim().length === 0; }
+function updateBtn(){ btn.disabled = !inp.value.trim() || !activeConvId; }
 
 window.toggleTool = function(id){
   var box = document.getElementById(id+'Box');
@@ -749,25 +1036,94 @@ function connect(){
   ws.onmessage = function(e){
     var msg;
     try { msg = JSON.parse(e.data); } catch(_){ return; }
-    removeTyping();
+    var cid = msg.conversation_id || activeConvId;
+    if(msg.type === 'conversations'){
+      conversations = msg.conversations || [];
+      if(conversations.length===0){
+        // will be created server-side, but fallback
+      } else {
+        if(!activeConvId || !conversations.some(function(c){return c.id===activeConvId;})){
+          activeConvId = conversations[0].id;
+          localStorage.setItem('activeConvId', activeConvId);
+        }
+      }
+      renderConvList();
+      if(activeConvId && (!convRows[activeConvId] || convRows[activeConvId].length===0)){
+        ws.send(JSON.stringify({type:'select_conversation', conversation_id:activeConvId}));
+      } else if(activeConvId){
+        rebuildActive();
+      }
+      updateBtn();
+      return;
+    }
+    if(msg.type === 'conversation_created'){
+      // Switch to newly created chat only for the creator (pendingNewChat)
+      if(pendingNewChat && msg.conversation_id){
+        pendingNewChat=false;
+        activeConvId=msg.conversation_id;
+        localStorage.setItem('activeConvId', activeConvId);
+        ensureConv(activeConvId);
+        // ensure conversations list has it (BroadcastConversations may arrive slightly after)
+        if(!conversations.some(function(c){return c.id===msg.conversation_id;})){
+          conversations.unshift({id:msg.conversation_id, title:msg.content||'New chat', updated_at:new Date().toISOString()});
+        }
+        renderConvList();
+        // request history (empty) and clear view
+        if(!convRows[activeConvId] || convRows[activeConvId].length===0){
+          chat.innerHTML='';
+          liveEl=null;
+          // history for new chat is empty but ensure we have it
+          ws.send(JSON.stringify({type:'select_conversation', conversation_id:activeConvId}));
+        } else {
+          rebuildActive();
+        }
+        updateBtn();
+      } else {
+        // for other clients, just ensure list will be updated via 'conversations' broadcast, do not switch
+      }
+      return;
+    }
+    if(msg.type === 'conversation_deleted'){
+      delete convRows[msg.conversation_id];
+      delete convLiveIdx[msg.conversation_id];
+      delete convToolCount[msg.conversation_id];
+      delete convUnread[msg.conversation_id];
+      if(activeConvId===msg.conversation_id){
+        activeConvId = conversations.length? conversations[0].id : null;
+        if(activeConvId) setActive(activeConvId); else chat.innerHTML='';
+      }
+      return;
+    }
+    if(msg.type === 'conversation_updated'){
+      var idx=conversations.findIndex(function(c){return c.id===msg.conversation_id;});
+      if(idx>=0) conversations[idx].title=msg.content;
+      renderConvList();
+      return;
+    }
     if(msg.type === 'history'){
+      var target = msg.conversation_id || cid;
       var params = msg.content;
       if(typeof params === 'string'){
         try{ params = JSON.parse(params); }catch(_){ params = null; }
       }
-      renderHistory(params);
+      renderHistoryFor(target, params);
+      if(target===activeConvId) rebuildActive();
       return;
     }
+    // per-conversation messages
+    var targetCid = msg.conversation_id || activeConvId;
+    if(!targetCid) return;
+    ensureConv(targetCid);
     if(msg.type === 'user'){
-      addUser(msg.content || '');
-      addTyping();
+      addUserTo(targetCid, msg.content||'');
+      addTypingTo(targetCid);
       return;
     }
-    if(msg.type === 'assistant'){ if(msg.content) addAssistant(msg.content, false); return; }
-    if(msg.type === 'intermediate'){ if(msg.content) addStream(msg.content); return; }
-    if(msg.type === 'tool_call'){ addTool(msg.tool || 'tool', msg.summary || '', msg.details || ''); return; }
-    if(msg.type === 'status'){ addStatus(msg.content || ''); return; }
-    if(msg.type === 'error'){ addError(msg.content || ''); return; }
+    if(msg.type === 'assistant'){ removeTypingFor(targetCid); if(msg.content) addAssistantTo(targetCid, msg.content, false); return; }
+    if(msg.type === 'intermediate'){ removeTypingFor(targetCid); if(msg.content) addStreamTo(targetCid, msg.content); return; }
+    if(msg.type === 'tool_call'){ addToolTo(targetCid, msg.tool||'tool', msg.summary||'', msg.details||''); return; }
+    if(msg.type === 'status'){ addStatusTo(targetCid, msg.content||''); return; }
+    if(msg.type === 'error'){ addErrorTo(targetCid, msg.content||''); return; }
   };
   ws.onclose = function(){ setTimeout(connect, 2000); };
   ws.onerror = function(){ try{ ws.close(); }catch(_){ } };
@@ -781,13 +1137,8 @@ inp.addEventListener('keydown', function(e){
   if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); }
 });
 newChat.addEventListener('click', function(){
-  liveEl = null;
-  chat.innerHTML = '';
-  var empty = document.createElement('div');
-  empty.className = 'empty';
-  empty.innerHTML = '<div class="empty-mark">✦</div><div class="empty-title">New conversation</div><div class="empty-sub">Fresh thread on screen. Server-side history is preserved.</div>';
-  chat.appendChild(empty);
-  inp.focus();
+  pendingNewChat=true;
+  ws.send(JSON.stringify({type:'create_conversation', content:'New chat'}));
   if(window.innerWidth <= 820){
     sidebar.classList.remove('open');
     backdrop.classList.remove('on');
