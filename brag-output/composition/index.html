@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <style>
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body {
+        margin: 0; width: 1920px; height: 1080px; overflow: hidden;
+        background: #181825;
+        font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+      }
+      #main { position: relative; width: 1920px; height: 1080px; overflow: hidden; }
+      .scene {
+        position: absolute; inset: 0; width: 1920px; height: 1080px;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+      }
+      #s1 { background: radial-gradient(1200px 700px at 50% 42%, #1e1e2e 0%, #181825 70%); }
+      #s2, #s3, #s4 { background: radial-gradient(1400px 800px at 50% 38%, #242438 0%, #1e1e2e 62%); }
+      #s5 { background: radial-gradient(1200px 700px at 50% 45%, #1e1e2e 0%, #11111b 75%); }
+
+      .kicker {
+        font-size: 30px; letter-spacing: 10px; color: #cba6f7; font-weight: 700;
+        margin-bottom: 34px;
+      }
+      .hook-line { font-size: 118px; font-weight: 800; color: #cdd6f4; line-height: 1.12; text-align: center; }
+      .hook-line .dim { color: #f38ba8; }
+
+      .badge {
+        display: inline-block; background: #cba6f7; color: #1e1e2e;
+        font-size: 64px; font-weight: 800; padding: 18px 54px; border-radius: 18px;
+        box-shadow: 0 0 90px rgba(203, 166, 247, 0.35);
+      }
+      .chip {
+        display: inline-block; background: #313244; color: #b4befe;
+        font-size: 34px; font-weight: 700; padding: 12px 30px; border-radius: 12px;
+        border: 2px solid #45475a; margin-top: 26px;
+      }
+      .status {
+        display: inline-block; font-size: 40px; font-weight: 800; padding: 12px 34px;
+        border-radius: 999px; margin-top: 30px; border: 3px solid transparent;
+      }
+      .thinking { color: #f9e2af; border-color: #f9e2af; }
+      .ready { color: #a6e3a1; border-color: #a6e3a1; }
+      .subline { font-size: 42px; color: #a6adc8; margin-top: 34px; text-align: center; }
+
+      .term {
+        width: 1420px; border: 3px solid #45475a; border-radius: 22px;
+        background: #181825; overflow: hidden;
+        box-shadow: 0 30px 120px rgba(0, 0, 0, 0.55);
+      }
+      .term-head {
+        display: flex; align-items: center; gap: 18px;
+        background: #181825; border-bottom: 2px solid #45475a; padding: 20px 30px;
+      }
+      .mini-badge { background: #cba6f7; color: #1e1e2e; font-weight: 800; font-size: 28px; padding: 6px 20px; border-radius: 8px; }
+      .mini-status { font-weight: 800; font-size: 28px; }
+      .term-body { padding: 30px 36px 34px 36px; }
+      .tline { font-size: 33px; line-height: 1.5; margin-bottom: 16px; padding-left: 22px; border-left: 6px solid transparent; }
+      .t-user { color: #cdd6f4; border-left-color: #89b4fa; }
+      .t-user .who { color: #89b4fa; font-weight: 800; }
+      .t-think { color: #f9e2af; border-left-color: #f9e2af; }
+      .t-tool { color: #94e2d5; border-left-color: #94e2d5; }
+      .t-tool .tag { font-weight: 800; }
+      .t-answer { color: #cdd6f4; border-left-color: #cba6f7; }
+      .t-answer .who { color: #cba6f7; font-weight: 800; }
+
+      .cards-title { font-size: 72px; font-weight: 800; color: #cdd6f4; margin-bottom: 54px; }
+      .cards { display: flex; gap: 34px; }
+      .card {
+        width: 400px; background: #313244; border: 3px solid #45475a; border-radius: 20px;
+        padding: 34px 30px; border-top: 10px solid #cba6f7;
+      }
+      .card h3 { font-size: 44px; color: #cdd6f4; margin-bottom: 16px; }
+      .card p { font-size: 29px; line-height: 1.45; color: #a6adc8; }
+      .card.teal { border-top-color: #94e2d5; }
+      .card.blue { border-top-color: #89b4fa; }
+      .card.green { border-top-color: #a6e3a1; }
+
+      .forever { font-size: 120px; font-weight: 800; color: #cdd6f4; text-align: center; }
+      .forever .dot { color: #a6e3a1; }
+      .lockup { font-size: 54px; font-weight: 800; color: #cba6f7; letter-spacing: 6px; margin-top: 30px; }
+      .build {
+        margin-top: 28px; font-size: 36px; color: #a6e3a1; background: #11111b;
+        border: 2px solid #45475a; border-radius: 12px; padding: 16px 36px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="main" data-composition-id="main" data-start="0" data-duration="20" data-width="1920" data-height="1080">
+
+      <!-- Scene 1: hook 0-3 -->
+      <section id="s1" class="scene clip" data-start="0" data-duration="3" data-track-index="0">
+        <div id="s1k" class="kicker">A GO AGENT RUNTIME</div>
+        <div id="s1a" class="hook-line">Most agents die</div>
+        <div id="s1b" class="hook-line">after <span class="dim">one answer.</span></div>
+      </section>
+
+      <!-- Scene 2: reveal 3-7 -->
+      <section id="s2" class="scene clip" data-start="3" data-duration="4" data-track-index="1">
+        <div id="s2badge" class="badge">🤖 IMMORTAL AGENT</div>
+        <div id="s2chip" class="chip">deepseek-v4-flash</div>
+        <div style="position: relative; height: 130px; margin-top: 6px;">
+          <div id="s2thinking" class="status thinking" data-layout-allow-overlap style="position:absolute; left:50%; transform:translateX(-50%); white-space:nowrap;">◐ THINKING</div>
+          <div id="s2ready" class="status ready" data-layout-allow-overlap style="position:absolute; left:50%; transform:translateX(-50%); white-space:nowrap;">● READY</div>
+        </div>
+        <div id="s2sub" class="subline">stays alive after the model finishes.</div>
+      </section>
+
+      <!-- Scene 3: terminal demo 7-12 -->
+      <section id="s3" class="scene clip" data-start="7" data-duration="5" data-track-index="2">
+        <div id="term" class="term">
+          <div class="term-head">
+            <span class="mini-badge">🤖 IMMORTAL AGENT</span>
+            <span id="s3status" class="mini-status" style="color:#a6e3a1;">● READY</span>
+          </div>
+          <div class="term-body">
+            <div id="s3u" class="tline t-user"><span class="who">you:</span> summarize responses.txt</div>
+            <div id="s3t" class="tline t-think">◐ thinking…</div>
+            <div id="s3tool" class="tline t-tool"><span class="tag">TOOL:bash_tool</span> ||| ran summary ||| done</div>
+            <div id="s3a" class="tline t-answer"><span class="who">agent:</span> Done. 14 replies logged — still here.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Scene 4: four inputs 12-16 -->
+      <section id="s4" class="scene clip" data-start="12" data-duration="4" data-track-index="3">
+        <div id="s4title" class="cards-title">Four ways to wake it.</div>
+        <div class="cards">
+          <div id="c1" class="card"><h3>TUI</h3><p>Bubble Tea terminal. Thinking, tools, answers live.</p></div>
+          <div id="c2" class="card teal"><h3>Web</h3><p>:8080 chat UI. Real-time tool visibility.</p></div>
+          <div id="c3" class="card blue"><h3>Telegram</h3><p>Bot + voice via Whisper. Replies anywhere.</p></div>
+          <div id="c4" class="card green"><h3>File</h3><p>messages.txt in, responses.txt out.</p></div>
+        </div>
+      </section>
+
+      <!-- Scene 5: outro 16-20 -->
+      <section id="s5" class="scene clip" data-start="16" data-duration="4" data-track-index="4">
+        <div id="s5line" class="forever"><span class="dot">●</span> READY. Forever.</div>
+        <div id="s5lock" class="lockup">IMMORTAL AGENT</div>
+        <div id="s5build" class="build">$ go build -o immortal</div>
+      </section>
+
+      <!-- Audio bed + SFX -->
+      <audio id="bg-music" data-start="0" data-duration="20" data-track-index="10" data-volume="0.32" src="assets/music/happy-beats-business-moves-vol-12-by-ende-dot-app.mp3"></audio>
+      <audio id="sfx-hook" data-start="0.25" data-duration="1" data-track-index="11" data-volume="0.8" src="assets/sfx/impact/impactSoft_medium_001.ogg"></audio>
+      <audio id="sfx-ready" data-start="5.4" data-duration="1" data-track-index="12" data-volume="0.7" src="assets/sfx/interface/bong_001.ogg"></audio>
+      <audio id="sfx-send" data-start="7.4" data-duration="1" data-track-index="13" data-volume="0.7" src="assets/sfx/interface/click_003.ogg"></audio>
+      <audio id="sfx-payoff" data-start="8.65" data-duration="1" data-track-index="14" data-volume="0.8" src="assets/sfx/impact/impactSoft_medium_003.ogg"></audio>
+      <audio id="sfx-c1" data-start="12.0" data-duration="1" data-track-index="15" data-volume="0.7" src="assets/sfx/casino/card-place-1.ogg"></audio>
+      <audio id="sfx-c2" data-start="12.55" data-duration="1" data-track-index="16" data-volume="0.7" src="assets/sfx/casino/card-place-2.ogg"></audio>
+      <audio id="sfx-c3" data-start="13.05" data-duration="1" data-track-index="17" data-volume="0.7" src="assets/sfx/casino/card-place-3.ogg"></audio>
+      <audio id="sfx-c4" data-start="13.6" data-duration="1" data-track-index="18" data-volume="0.7" src="assets/sfx/casino/card-place-4.ogg"></audio>
+      <audio id="sfx-logo" data-start="17.4" data-duration="2" data-track-index="19" data-volume="0.8" src="assets/sfx/impact/impactBell_heavy_000.ogg"></audio>
+    </div>
+
+    <script>
+      const tl = gsap.timeline({ paused: true });
+
+      // Scene 1 — hook slam (0-3)
+      tl.fromTo("#s1k", { opacity: 0, y: -14 }, { opacity: 1, y: 0, duration: 0.4, ease: "power2.out" }, 0.1);
+      tl.fromTo("#s1a", { opacity: 0, scale: 1.18 }, { opacity: 1, scale: 1, duration: 0.45, ease: "power4.out" }, 0.25);
+      tl.fromTo("#s1b", { opacity: 0, y: 44 }, { opacity: 1, y: 0, duration: 0.45, ease: "power3.out" }, 0.6);
+      tl.to("#s1", { opacity: 0, duration: 0.3, ease: "power1.in" }, 2.7);
+
+      // Scene 2 — badge reveal (3-7)
+      tl.fromTo("#s2badge", { opacity: 0, scale: 0.82 }, { opacity: 1, scale: 1, duration: 0.6, ease: "back.out(1.4)" }, 3.2);
+      tl.fromTo("#s2chip", { opacity: 0, y: 22 }, { opacity: 1, y: 0, duration: 0.4, ease: "power2.out" }, 3.6);
+      tl.fromTo("#s2thinking", { opacity: 0 }, { opacity: 1, duration: 0.3 }, 4.0);
+      // beat-locked flip: bong at 5.4
+      tl.to("#s2thinking", { opacity: 0, duration: 0.25 }, 5.4);
+      tl.fromTo("#s2ready", { opacity: 0, scale: 0.9 }, { opacity: 1, scale: 1, duration: 0.4, ease: "back.out(1.6)" }, 5.45);
+      tl.fromTo("#s2sub", { opacity: 0, y: 24 }, { opacity: 1, y: 0, duration: 0.45, ease: "power2.out" }, 5.8);
+      // subtle glow breathing on the badge (stand-in for audio-reactive presence)
+      tl.to("#s2badge", { boxShadow: "0 0 140px rgba(203,166,247,0.55)", duration: 0.7, yoyo: true, repeat: 1, ease: "sine.inOut" }, 5.5);
+      tl.to("#s2", { opacity: 0, scale: 1.04, duration: 0.3, ease: "power1.in" }, 6.7);
+
+      // Scene 3 — terminal demo (7-12), payoff beat-locked near 8.74
+      tl.fromTo("#term", { opacity: 0, y: 40, scale: 0.98 }, { opacity: 1, y: 0, scale: 1, duration: 0.5, ease: "power2.out" }, 7.05);
+      tl.fromTo("#s3u", { opacity: 0, x: -26 }, { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, 7.4);
+      tl.fromTo("#s3t", { opacity: 0 }, { opacity: 1, duration: 0.3 }, 7.9);
+      tl.fromTo("#s3tool", { opacity: 0, x: -26 }, { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, 8.2);
+      tl.to("#s3t", { opacity: 0.35, duration: 0.3 }, 8.6);
+      tl.fromTo("#s3a", { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.4, ease: "power2.out" }, 8.65);
+      tl.fromTo("#s3status", { opacity: 0.4 }, { opacity: 1, duration: 0.3 }, 9.0);
+      tl.to("#s3", { opacity: 0, duration: 0.3, ease: "power1.in" }, 11.7);
+
+      // Scene 4 — cards on the beat grid (12-16)
+      tl.fromTo("#s4title", { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.4, ease: "power2.out" }, 11.9);
+      tl.fromTo("#c1", { opacity: 0, y: 60 }, { opacity: 1, y: 0, duration: 0.35, ease: "back.out(1.5)" }, 12.0);
+      tl.fromTo("#c2", { opacity: 0, y: 60 }, { opacity: 1, y: 0, duration: 0.35, ease: "back.out(1.5)" }, 12.55);
+      tl.fromTo("#c3", { opacity: 0, y: 60 }, { opacity: 1, y: 0, duration: 0.35, ease: "back.out(1.5)" }, 13.05);
+      tl.fromTo("#c4", { opacity: 0, y: 60 }, { opacity: 1, y: 0, duration: 0.35, ease: "back.out(1.5)" }, 13.6);
+      tl.to("#s4", { opacity: 0, duration: 0.3, ease: "power1.in" }, 15.7);
+
+      // Scene 5 — outro (16-20), logo beat-locked near 17.47
+      tl.fromTo("#s5line", { opacity: 0, scale: 1.12 }, { opacity: 1, scale: 1, duration: 0.55, ease: "power3.out" }, 16.1);
+      tl.fromTo("#s5lock", { opacity: 0, scale: 0.85 }, { opacity: 1, scale: 1, duration: 0.55, ease: "back.out(1.3)" }, 17.4);
+      tl.fromTo("#s5build", { opacity: 0, y: 24 }, { opacity: 1, y: 0, duration: 0.4, ease: "power2.out" }, 17.9);
+
+      window.__timelines["main"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>

@@ -1,0 +1,14 @@
+Most agents die after one answer. Immortal Agent doesn't.
+
+It's a Go 1.25 runtime — a single `go build -o immortal` binary — that stays alive after the model finishes. One process keeps waiting: TUI, Web, Telegram, or a file on disk can wake it again.
+
+The architecture is lean by design. No framework layer, no queue service, no separate worker process. Just `main.go` coordinating goroutines across an event bus, the LLM loop, persistence, and four input paths — all sharing one SQLite database partitioned by channel.
+
+What it can do out of the box:
+5 core tools (bash execution, parallel sub-agents, web search, URL fetch, email) · 4 memory tools (add/view/update/delete long-term facts) · 6 scheduling tools (Telegram + local). Real-time tool visibility via hooks — same experience whether you're in the terminal, a browser tab, or on Telegram.
+
+6 external integrations: OpenAI-compatible chat completions, Groq Whisper for voice transcription, Jina for search/fetch, AgentMail, SQLite, plus the built-in WebSocket server on :8080.
+
+Defaults: deepseek-v4-flash on OpenRouter. Swap the model, the base URL, or the API key and it just works.
+
+Built it because every agent I've used dies when the response ends. This one doesn't.

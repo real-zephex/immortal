@@ -1,0 +1,1 @@
+IMMORTAL AGENT. Most agents die after one answer — this one stays ● READY forever. TUI, Web, Telegram, and file polling in one tiny Go binary.

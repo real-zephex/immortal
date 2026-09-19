@@ -1,5 +1,7 @@
 # Immortal Agent
 
+<video src="brag-output/brag.mp4" width="100%" controls poster="brag-output/brag.jpg"></video>
+
 Immortal Agent is a small Go agent runtime that stays alive after a model finishes a response. It accepts work from long-running input loops, sends that work through an OpenAI-compatible chat-completions model with tools, persists conversation state, and then waits for the next event.
 
 The current project has four primary input paths:
