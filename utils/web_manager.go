@@ -55,6 +55,11 @@ func (m *WebManager) ProcessMessage(ctx context.Context, conversationID, content
 	lock.Lock()
 	defer lock.Unlock()
 
+	if WebHook != nil {
+		WebHook.Broadcast(Envelope{Type: "run_state", Content: "running", ConversationID: conversationID})
+		defer WebHook.Broadcast(Envelope{Type: "run_state", Content: "idle", ConversationID: conversationID})
+	}
+
 	// per-conversation cancellable context
 	taskCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
@@ -176,4 +181,12 @@ func (m *WebManager) CancelConversation(conversationID string) {
 	if ok {
 		cancel()
 	}
+}
+
+// IsRunning reports whether a task is currently executing for the conversation.
+func (m *WebManager) IsRunning(conversationID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.cancels[conversationID]
+	return ok
 }

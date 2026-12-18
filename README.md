@@ -82,29 +82,59 @@ By default, `./immortal` will start in **TUI mode** if a terminal is detected.
 
 ## WebSocket Web UI
 
-When `--web` is passed, the agent starts an HTTP server on `:8080` with an embedded chat interface.
+When `--web` is passed, the agent starts an HTTP server on `:8080` with a self-contained, embedded operator console.
 
 ### Features
-- **Real-time tool visibility**: Tool calls, intermediate messages, and status updates stream to the browser.
-- **Shared history**: Uses the same `"default"` DB channel as TUI — conversation history is shared.
-- **Multi-client**: Multiple browser tabs can connect simultaneously.
+- **Multi-conversation**: create, rename, search, delete, and clear conversations from the sidebar; each conversation keeps its own history in SQLite.
+- **Live run view**: user messages, agent notes, tool calls, tool results, and the final reply stream in order. Each tool call is an expandable trace with arguments and output.
+- **Run controls**: stop a running agent with the stop button or `Esc`; messages sent while a run is active are queued and start when the current run finishes.
+- **Run inspector**: live telemetry (model, uptime, PID, connected clients, run state) plus per-conversation activity and message/tool counts.
+- **Markdown + export**: replies render headings, lists, tables, blockquotes, links, and code blocks with copy buttons; any conversation exports to Markdown via `/api/export?conversation_id=...`.
+- **Resilient**: the UI reconnects automatically, works on mobile, and uses no external CDN or font requests.
+
+### Keyboard shortcuts
+| Action | Shortcut |
+| --- | --- |
+| Send message | `Enter` |
+| New line | `Shift+Enter` |
+| New session | `Mod+Shift+O` |
+| Find session | `Mod+K` |
+| Stop active run | `Esc` |
+
+### HTTP API
+- `GET /api/conversations` — conversation list as JSON.
+- `GET /api/status` — runtime telemetry (model, uptime, PID, clients, conversation count).
+- `GET /api/export?conversation_id=<id>` — download a conversation as Markdown.
 
 ### Protocol
 
+All WebSocket messages are JSON objects with a `type` field and a `conversation_id` where relevant. Client messages may include `conversation_id` to target a specific conversation.
+
 **Client → Server:**
 ```json
-{"type": "chat_message", "content": "your message"}
+{"type": "chat_message", "conversation_id": "...", "content": "your message"}
+{"type": "create_conversation", "content": "optional title"}
+{"type": "select_conversation", "conversation_id": "..."}
+{"type": "rename_conversation", "conversation_id": "...", "content": "new title"}
+{"type": "delete_conversation", "conversation_id": "..."}
+{"type": "clear_conversation", "conversation_id": "..."}
+{"type": "cancel_conversation", "conversation_id": "..."}
+{"type": "list_conversations"}
 ```
 
 **Server → Client:**
 ```json
-{"type": "history", "content": "[...]"}      // full conversation on connect
-{"type": "user", "content": "..."}           // echo of user message
-{"type": "intermediate", "content": "..."}   // model's in-progress text
-{"type": "tool_call", "tool": "...", "summary": "...", "details": "..."}
-{"type": "status", "content": "..."}
-{"type": "assistant", "content": "..."}      // final assistant response
-{"type": "error", "content": "..."}
+{"type": "conversations", "conversations": [...]}
+{"type": "history", "conversation_id": "...", "content": "[]"}   // JSON-encoded message history
+{"type": "conversation_created|conversation_deleted|conversation_cleared|conversation_updated", "conversation_id": "...", "content": "..."}
+{"type": "user", "conversation_id": "...", "content": "..."}
+{"type": "intermediate", "conversation_id": "...", "content": "..."}
+{"type": "tool_call", "conversation_id": "...", "id": "...", "tool": "...", "summary": "...", "details": "..."}
+{"type": "tool_result", "conversation_id": "...", "id": "...", "tool": "...", "content": "..."}
+{"type": "status", "conversation_id": "...", "content": "..."}
+{"type": "run_state", "conversation_id": "...", "content": "running|idle"}
+{"type": "assistant", "conversation_id": "...", "content": "..."}
+{"type": "error", "conversation_id": "...", "content": "..."}
 ```
 
 ### Usage Examples

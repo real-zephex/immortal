@@ -503,6 +503,14 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 			},
 		)
 		if err != nil {
+			if ctx.Err() != nil {
+				// Cancellation is user-initiated; report it as a state change,
+				// not as a model error.
+				if convID != "" && WebHook != nil {
+					WebHook.Broadcast(Envelope{Type: "status", Content: "Run cancelled.", ConversationID: convID})
+				}
+				return ""
+			}
 			if PrintHook != nil {
 				PrintHook(fmt.Sprintf("[ERROR] %v\n", err))
 			} else {
@@ -559,12 +567,16 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 				PrintHook(fmt.Sprintf("TOOL:%s|||%s|||%s\n", toolName, summary, details))
 			}
 			if convID != "" && WebHook != nil {
-				WebHook.Broadcast(Envelope{Type: "tool_call", Tool: toolName, Summary: summary, Details: details, ConversationID: convID})
+				WebHook.Broadcast(Envelope{Type: "tool_call", ID: tool.ID, Tool: toolName, Summary: summary, Details: details, ConversationID: convID})
 			}
 
 			toolResult, err := ExecuteTool(toolName, toolArguments)
 			if err != nil {
 				toolResult = err.Error()
+			}
+
+			if convID != "" && WebHook != nil {
+				WebHook.Broadcast(Envelope{Type: "tool_result", ID: tool.ID, Tool: toolName, Content: truncateForUI(toolResult, 6000), ConversationID: convID})
 			}
 
 			*localMessages = append(*localMessages, openai.ToolMessage(toolResult, tool.ID))
