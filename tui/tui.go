@@ -18,6 +18,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 )
 
@@ -26,6 +27,21 @@ type intermediateMsg string
 type statusMsg string
 type logMsg string
 type sendErrorMsg string
+
+type entryKind int
+
+const (
+	entryUser entryKind = iota
+	entryAssistant
+	entryToolLog
+	entryError
+	entryNotice
+)
+
+type chatEntry struct {
+	kind entryKind
+	text string
+}
 
 const (
 	defaultViewportHeight = 20
@@ -44,7 +60,7 @@ type tuiModel struct {
 	viewport viewport.Model
 	textarea textarea.Model
 	spinner  spinner.Model
-	messages []string
+	entries  []chatEntry
 	width    int
 	height   int
 
@@ -64,6 +80,7 @@ func (m *tuiModel) Init() tea.Cmd {
 }
 
 func (m *tuiModel) headerView() string {
+	width := max(m.width, 1)
 	logo := LogoBadgeStyle.Render(" 🤖 IMMORTAL AGENT ")
 	model := ModelBadgeStyle.Render(*m.model)
 
@@ -79,22 +96,51 @@ func (m *tuiModel) headerView() string {
 	left := lipgloss.JoinHorizontal(lipgloss.Center, logo, " ", model, " ", status)
 	right := SubtleStyle.Render("Alt+Enter: Newline │ Esc: Abort │ /help: Commands │ Ctrl+C: Exit")
 
-	gapWidth := max(m.width-lipgloss.Width(left)-lipgloss.Width(right), 1)
-	// if gapWidth < 1 {
-	// 		gapWidth = 1
-	// 	}
+	// Drop the keyboard hint on narrow terminals so the header never wraps.
+	if lipgloss.Width(left)+lipgloss.Width(right)+1 > width {
+		right = ""
+	}
+	gapWidth := max(width-lipgloss.Width(left)-lipgloss.Width(right), 1)
 	spacer := strings.Repeat(" ", gapWidth)
 
 	topBar := lipgloss.JoinHorizontal(lipgloss.Center, left, spacer, right)
-	return HeaderStyle.Width(m.width).Render(topBar)
+	topBar = ansi.Truncate(topBar, width, "")
+	return HeaderStyle.Width(width).Render(topBar)
 }
 
 func (m *tuiModel) renderContent() string {
+	width := m.contentWidth()
 	var sb strings.Builder
-	for _, text := range m.messages {
-		sb.WriteString(text)
+	for _, entry := range m.entries {
+		switch entry.kind {
+		case entryUser:
+			sb.WriteString(formatUserMessage(entry.text, width))
+		case entryAssistant:
+			sb.WriteString(formatAssistantMessage(entry.text, width))
+		case entryToolLog:
+			sb.WriteString(formatToolLog(entry.text, width))
+		case entryError:
+			sb.WriteString(formatErrorMessage(entry.text, width))
+		default:
+			sb.WriteString(clampBlock(entry.text, width))
+		}
 	}
 	return sb.String()
+}
+
+func (m *tuiModel) contentWidth() int {
+	width := m.viewport.Width
+	if width <= 0 {
+		width = m.width
+	}
+	if width <= 0 {
+		width = 80
+	}
+	return width
+}
+
+func (m *tuiModel) addEntry(kind entryKind, text string) {
+	m.entries = append(m.entries, chatEntry{kind: kind, text: text})
 }
 
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -185,17 +231,34 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 
-			if strings.HasPrefix(input, "/") {
+			if strings.HasPrefix(input, "/model") {
+				newModel := strings.TrimSpace(strings.TrimPrefix(input, "/model"))
+				if newModel == "" {
+					m.addEntry(entryError, "Usage: /model <model-name>")
+					m.viewport.SetContent(m.renderContent())
+					m.viewport.GotoBottom()
+					m.resize(m.width, m.height)
+					return m, nil
+				}
+				utils.SetModel(newModel)
+				*m.model = newModel
+				m.addEntry(entryNotice, "\n"+StatusStyle.Render("Model changed to: "+newModel)+"\n")
+				m.viewport.SetContent(m.renderContent())
+				m.viewport.GotoBottom()
+				m.resize(m.width, m.height)
+				return m, nil
+			} else if strings.HasPrefix(input, "/") {
 				switch input {
+				// fmt.Fprintf(&sb, "\n%s\n", AssistantHeaderStyle.Render("✦ STORED MEMORIES"))
 				case "/help":
-					m.messages = append(m.messages, formatHelpMenu())
+					m.addEntry(entryNotice, formatHelpMenu())
 					m.viewport.SetContent(m.renderContent())
 					m.viewport.GotoBottom()
 					m.resize(m.width, m.height)
 					return m, nil
 				case "/clear":
 					utils.ClearConversations(m.db)
-					m.messages = nil
+					m.entries = nil
 					m.viewport.SetContent("")
 					m.viewport.GotoBottom()
 					m.statusText = "Conversation cleared"
@@ -210,14 +273,17 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						content = SubtleStyle.Render("No stored memories found.")
 					} else {
 						var sb strings.Builder
-						sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ STORED MEMORIES") + "\n")
-						sb.WriteString(SubtleStyle.Render("  Use full ID with memory_delete tool\n") + "\n")
+						fmt.Fprintf(&sb, "\n%s\n", AssistantHeaderStyle.Render("✦ STORED MEMORIES"))
+						// sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ STORED MEMORIES") + "\n")
+						// sb.WriteString(SubtleStyle.Render("  Use full ID with memory_delete tool\n") + "\n")
+						fmt.Fprintf(&sb, "\n%s\n", SubtleStyle.Render("  Use full ID with memory_delete tool\n"))
 						for _, r := range records {
-							sb.WriteString("  " + KeyBadgeStyle.Render(r.ID) + " " + r.Content + "\n")
+							// sb.WriteString("  " + KeyBadgeStyle.Render(r.ID) + " " + r.Content + "\n")
+							fmt.Fprintf(&sb, "  %s %s\n", KeyBadgeStyle.Render(r.ID), r.Content)
 						}
 						content = sb.String()
 					}
-					m.messages = append(m.messages, content+"\n")
+					m.addEntry(entryNotice, content+"\n")
 					m.viewport.SetContent(m.renderContent())
 					m.viewport.GotoBottom()
 					m.resize(m.width, m.height)
@@ -243,7 +309,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 						content = sb.String()
 					}
-					m.messages = append(m.messages, content+"\n")
+					m.addEntry(entryNotice, content+"\n")
 					m.viewport.SetContent(m.renderContent())
 					m.viewport.GotoBottom()
 					m.resize(m.width, m.height)
@@ -251,18 +317,18 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case "/status":
 					var sb strings.Builder
 					sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ SYSTEM STATUS") + "\n\n")
-					sb.WriteString("  " + KeyBadgeStyle.Render("Model") + "        deepseek-v4-flash\n")
+					sb.WriteString("  " + KeyBadgeStyle.Render("Model") + "        " + *m.model + "\n")
 					sb.WriteString("  " + KeyBadgeStyle.Render("Base URL") + "     https://openrouter.ai/api/v1\n")
-					fmt.Fprintf(&sb, "  %s     %d messages in current session\n", KeyBadgeStyle.Render("Messages"), len(m.messages))
+					fmt.Fprintf(&sb, "  %s     %d messages in current session\n", KeyBadgeStyle.Render("Messages"), len(m.entries))
 					tasks := utils.ListLocalTasks()
 					fmt.Fprintf(&sb, "  %s        %d active background tasks\n", KeyBadgeStyle.Render("Tasks"), len(tasks))
-					m.messages = append(m.messages, sb.String()+"\n")
+					m.addEntry(entryNotice, sb.String()+"\n")
 					m.viewport.SetContent(m.renderContent())
 					m.viewport.GotoBottom()
 					m.resize(m.width, m.height)
 					return m, nil
 				default:
-					m.messages = append(m.messages, fmt.Sprintf("\n%s\n", ErrorMsgStyle.Render("Unknown command: "+input)))
+					m.addEntry(entryError, "Unknown command: "+input)
 					m.viewport.SetContent(m.renderContent())
 					m.viewport.GotoBottom()
 					m.resize(m.width, m.height)
@@ -270,7 +336,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 
-			m.messages = append(m.messages, formatUserMessage(input, m.viewport.Width))
+			m.addEntry(entryUser, input)
 			m.viewport.SetContent(m.renderContent())
 			m.viewport.GotoBottom()
 
@@ -293,7 +359,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case intermediateMsg:
 		intermediateText := string(msg)
 		if intermediateText != "" {
-			m.messages = append(m.messages, formatAssistantMessage(intermediateText, m.viewport.Width))
+			m.addEntry(entryAssistant, intermediateText)
 			m.viewport.SetContent(m.renderContent())
 			m.viewport.GotoBottom()
 		}
@@ -302,7 +368,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case responseMsg:
 		if m.aborted {
 			m.aborted = false
-			m.messages = append(m.messages, SubtleStyle.Render("\n⏹ Task aborted.\n"))
+			m.addEntry(entryNotice, SubtleStyle.Render("\n⏹ Task aborted.\n"))
 			m.viewport.SetContent(m.renderContent())
 			m.viewport.GotoBottom()
 			return m, waitForResponse(m.ctx, m.responseCh)
@@ -315,9 +381,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusText = pendingStatus(m.pending)
 		responseText := string(msg)
 		if responseText != "" {
-			m.messages = append(m.messages, formatAssistantMessage(responseText, m.viewport.Width))
+			m.addEntry(entryAssistant, responseText)
 		} else {
-			m.messages = append(m.messages, SubtleStyle.Render("\nNo response returned.\n"))
+			m.addEntry(entryNotice, SubtleStyle.Render("\nNo response returned.\n"))
 		}
 		m.viewport.SetContent(m.renderContent())
 		m.viewport.GotoBottom()
@@ -330,8 +396,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case logMsg:
-		text := string(msg)
-		m.messages = append(m.messages, formatToolLog(text))
+		m.addEntry(entryToolLog, string(msg))
 		m.viewport.SetContent(m.renderContent())
 		m.viewport.GotoBottom()
 		return m, nil
@@ -343,7 +408,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.thinking = m.pending > 0
 		m.resize(m.width, m.height)
 		m.statusText = pendingStatus(m.pending)
-		m.messages = append(m.messages, fmt.Sprintf("\n%s\n", ErrorMsgStyle.Render(string(msg))))
+		m.addEntry(entryError, string(msg))
 		m.viewport.SetContent(m.renderContent())
 		m.viewport.GotoBottom()
 		return m, nil
@@ -421,16 +486,16 @@ func (m *tuiModel) View() string {
 	if m.width == 0 || m.height == 0 {
 		return "Initializing..."
 	}
+	width := max(m.width, 1)
 
-	var s strings.Builder
-	s.WriteString(m.headerView() + "\n")
-	s.WriteString(ViewportStyle.Render(m.viewport.View()))
-
+	header := m.headerView()
+	vpView := ViewportStyle.Render(m.viewport.View())
+	statusLine := ""
 	if m.thinking {
-		s.WriteString("\n " + m.spinner.View() + " " + StatusStyle.Render(m.statusText))
+		statusLine = " " + m.spinner.View() + " " + StatusStyle.Render(m.statusText)
+		statusLine = ansi.Truncate(statusLine, width, "")
 	}
 
-	s.WriteString("\n")
 	promptPrefix := PromptStyle.Render("❯") + " "
 	inputView := promptPrefix + m.textarea.View()
 
@@ -438,9 +503,35 @@ func (m *tuiModel) View() string {
 	if m.thinking {
 		boxStyle = InputBoxActiveStyle
 	}
-	s.WriteString(boxStyle.Width(max(10, m.width-4)).Render(inputView))
+	box := boxStyle.Width(max(10, width-4)).Render(inputView)
 
-	return s.String()
+	parts := []string{header, vpView}
+	if statusLine != "" {
+		parts = append(parts, statusLine)
+	}
+	parts = append(parts, box)
+	out := strings.Join(parts, "\n")
+
+	// Never let the view grow taller than the terminal: trim from the top of
+	// the scrollable viewport if needed (bottom-anchored content is kept).
+	lines := strings.Split(out, "\n")
+	if len(lines) > m.height {
+		excess := len(lines) - m.height
+		vpLines := strings.Split(vpView, "\n")
+		if keep := len(vpLines) - excess; keep >= 1 {
+			parts[1] = strings.Join(vpLines[len(vpLines)-keep:], "\n")
+			out = strings.Join(parts, "\n")
+			lines = strings.Split(out, "\n")
+		}
+		if len(lines) > m.height {
+			lines = lines[len(lines)-m.height:]
+			out = strings.Join(lines, "\n")
+		}
+	}
+
+	// Truncate (never wrap) any remaining over-wide lines so the terminal
+	// cannot reflow them and corrupt the alt-screen layout.
+	return truncateLines(out, width)
 }
 
 func waitForResponse(ctx context.Context, responseCh <-chan string) tea.Cmd {
@@ -549,7 +640,7 @@ func RunTUI(ctx context.Context, cancel context.CancelFunc, db *sql.DB, eventsCh
 	defer cancel()
 
 	ta := textarea.New()
-	ta.Placeholder = fmt.Sprintf("Ask immortal agent - %s something... (Alt+Enter for new line)", *model)
+	ta.Placeholder = "Ask immortal agent something... (Alt+Enter for new line)"
 	ta.Prompt = ""
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 4096
@@ -601,10 +692,10 @@ func RunTUI(ctx context.Context, cancel context.CancelFunc, db *sql.DB, eventsCh
 			}
 			switch role {
 			case "user":
-				m.messages = append(m.messages, formatUserMessage(content, vp.Width))
+				m.addEntry(entryUser, content)
 				m.addHistory(content)
 			case "assistant":
-				m.messages = append(m.messages, formatAssistantMessage(content, vp.Width))
+				m.addEntry(entryAssistant, content)
 			}
 		}
 	}
@@ -654,10 +745,7 @@ func formatHelpMenu() string {
 
 func formatUserMessage(text string, width int) string {
 	header := UserHeaderStyle.Render("❯ YOU")
-	wrapLimit := max(width-6, minMessageWidth)
-	// if wrapLimit < minMessageWidth {
-	// 	wrapLimit = minMessageWidth
-	// }
+	wrapLimit := max(width-4, 1)
 	wrappedInput := wrapText(text, wrapLimit)
 	lines := strings.Split(wrappedInput, "\n")
 	var formatted strings.Builder
@@ -670,7 +758,9 @@ func formatUserMessage(text string, width int) string {
 
 func formatAssistantMessage(text string, width int) string {
 	header := AssistantHeaderStyle.Render("✦ ASSISTANT")
-	rendered := renderToStringWithWidth(text, width-2)
+	innerWidth := max(width-2, 1) // AssistantMsgStyle adds a left border + padding
+	rendered := renderToStringWithWidth(text, innerWidth)
+	rendered = clampBlock(rendered, innerWidth)
 	lines := strings.Split(rendered, "\n")
 	var formatted strings.Builder
 	formatted.WriteString("\n" + header + "\n")
@@ -680,16 +770,24 @@ func formatAssistantMessage(text string, width int) string {
 	return formatted.String()
 }
 
-func formatToolLog(text string) string {
+func formatErrorMessage(text string, width int) string {
+	return "\n" + ErrorMsgStyle.Render(clampBlock(text, max(width, 1))) + "\n"
+}
+
+func formatToolLog(text string, width int) string {
+	width = max(width, 1)
 	cleanText := text
 	cleanText = strings.TrimPrefix(cleanText, "🔧 ")
 	cleanText = strings.TrimPrefix(cleanText, "✦ ")
 	cleanText = strings.TrimSpace(cleanText)
 
+	// ToolBoxStyle adds a left border + left padding (2 columns).
+	boxWidth := max(width-2, 1)
+
 	if strings.HasPrefix(cleanText, "[ERROR]") {
-		return "\n" + ToolBoxStyle.BorderForeground(ColorRed).Render(
-			ToolTagStyle.Foreground(ColorRed).Render("✕ ERROR")+" "+ErrorMsgStyle.Render(cleanText),
-		) + "\n"
+		inner := ToolTagStyle.Foreground(ColorRed).Render("✕ ERROR") + " " + ErrorMsgStyle.Render(cleanText)
+		inner = ansi.Wrap(inner, boxWidth, "")
+		return "\n" + ToolBoxStyle.BorderForeground(ColorRed).Render(inner) + "\n"
 	}
 
 	if strings.HasPrefix(cleanText, "TOOL:") {
@@ -698,16 +796,17 @@ func formatToolLog(text string) string {
 			toolName := strings.TrimPrefix(parts[0], "TOOL:")
 			summary := parts[1]
 			details := parts[2]
-			return formatStructuredToolLog(toolName, summary, details)
+			return formatStructuredToolLog(toolName, summary, details, width)
 		}
 	}
 
-	return "\n" + ToolBoxStyle.Render(
-		ToolTagStyle.Render("⚡ TOOL")+" "+ToolCallStyle.Render(cleanText),
-	) + "\n"
+	inner := ToolTagStyle.Render("⚡ TOOL") + " " + ToolCallStyle.Render(cleanText)
+	inner = ansi.Wrap(inner, boxWidth, "")
+	return "\n" + ToolBoxStyle.Render(inner) + "\n"
 }
 
-func formatStructuredToolLog(toolName, summary, details string) string {
+func formatStructuredToolLog(toolName, summary, details string, width int) string {
+	width = max(width, 1)
 	icon := "⚡"
 	toolColor := ColorTeal
 
@@ -746,14 +845,20 @@ func formatStructuredToolLog(toolName, summary, details string) string {
 
 	var sb strings.Builder
 	sb.WriteString("\n")
-	sb.WriteString(ToolTagStyle.Render(icon) + " " + nameStyle.Render(toolName) + " " + summaryStyle.Render(summary) + "\n")
+	header := ToolTagStyle.Render(icon) + " " + nameStyle.Render(toolName) + " " + summaryStyle.Render(summary)
+	header = ansi.Wrap(header, width, "")
+	sb.WriteString(header + "\n")
 
 	if details != "" {
+		innerWidth := max(width-2, 1) // details are prefixed with two spaces
 		for line := range strings.SplitSeq(details, "\n") {
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
-			sb.WriteString("  " + SubtleStyle.Render(line) + "\n")
+			wrapped := ansi.Wrap(line, innerWidth, "")
+			for _, detailLine := range strings.Split(wrapped, "\n") {
+				sb.WriteString("  " + SubtleStyle.Render(detailLine) + "\n")
+			}
 		}
 	}
 
@@ -761,8 +866,8 @@ func formatStructuredToolLog(toolName, summary, details string) string {
 }
 
 func renderToStringWithWidth(text string, width int) string {
-	if width < minMessageWidth {
-		width = minMessageWidth
+	if width < 1 {
+		width = 1
 	}
 	r, err := glamour.NewTermRenderer(
 		glamour.WithAutoStyle(),
@@ -776,6 +881,39 @@ func renderToStringWithWidth(text string, width int) string {
 		return text
 	}
 	return strings.Trim(out, " \n\t")
+}
+
+// clampBlock wraps every line of text (including ANSI-styled text) to width.
+func clampBlock(text string, width int) string {
+	if width <= 0 || text == "" {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	changed := false
+	for i, line := range lines {
+		if ansi.StringWidth(line) > width {
+			lines[i] = ansi.Wrap(line, width, "")
+			changed = true
+		}
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(lines, "\n")
+}
+
+// truncateLines cuts any line wider than width without adding new lines.
+func truncateLines(text string, width int) string {
+	if width <= 0 || text == "" {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if ansi.StringWidth(line) > width {
+			lines[i] = ansi.Truncate(line, width, "")
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func wrapText(text string, limit int) string {

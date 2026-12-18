@@ -27,8 +27,8 @@ const (
 )
 
 type getFileResponse struct {
-	OK     bool         `json:"ok"`
-	Result fileResult   `json:"result"`
+	OK     bool       `json:"ok"`
+	Result fileResult `json:"result"`
 }
 
 type fileResult struct {
@@ -64,21 +64,21 @@ func botClient(key string) error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize Telegram bot: %v", err)
 	}
-	fmt.Println("Telegram bot initialized successfully.")
+	DebugPrint("Telegram bot initialized successfully.\n")
 	return nil
 }
 
 func StartTelegramBot(ctx context.Context, db *sql.DB) {
-	fmt.Println("Starting Telegram bot in background mode...")
+	DebugPrint("Starting Telegram bot in background mode...\n")
 
 	botKey, err := telegramBotKeyCheck()
 	if err != nil {
-		fmt.Println(err)
+		DebugPrint("%v\n", err)
 		return
 	}
 
 	if err := botClient(botKey); err != nil {
-		fmt.Println(err)
+		DebugPrint("%v\n", err)
 		return
 	}
 
@@ -92,7 +92,7 @@ func StartTelegramBot(ctx context.Context, db *sql.DB) {
 func telegramProducer(ctx context.Context, db *sql.DB, eventCh chan<- TelegramEvent) {
 	_, err := telegramBotKeyCheck()
 	if err != nil {
-		fmt.Println(err)
+		DebugPrint("%v\n", err)
 		return
 	}
 
@@ -100,12 +100,12 @@ func telegramProducer(ctx context.Context, db *sql.DB, eventCh chan<- TelegramEv
 	updateConfig.Timeout = 30
 	updates := telegramBot.GetUpdatesChan(updateConfig)
 
-	fmt.Println("Listening for Telegram events...")
+	DebugPrint("Listening for Telegram events...\n")
 
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Println("Telegram bot shutting down...")
+			DebugPrint("Telegram bot shutting down...\n")
 			return
 		case update, ok := <-updates:
 			if !ok {
@@ -194,7 +194,7 @@ func telegramConsumer(ctx context.Context, db *sql.DB, eventCh <-chan TelegramEv
 			if ephemeral {
 				snap = make([]openai.ChatCompletionMessageParamUnion, len(params))
 				copy(snap, params)
-				snap = append(snap, openai.UserMessage("⏰ " + event.Payload))
+				snap = append(snap, openai.UserMessage("⏰ "+event.Payload))
 			} else {
 				params = append(params, openai.UserMessage(event.Payload))
 			}
@@ -421,5 +421,3 @@ func sendImage(chatID int64, filepath string) error {
 	}
 	return nil
 }
-
-

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"immortal/tui"
 	"immortal/utils"
+	"log"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,6 +26,7 @@ var (
 	flagTUI     = flag.Bool("tui", false, "force TUI mode")
 	flagNoTUI   = flag.Bool("no-tui", false, "disable TUI mode (headless)")
 	flagNoTG    = flag.Bool("no-tg", false, "disable Telegram bot")
+	flagWeb     = flag.Bool("web", false, "enable WebSocket web server")
 	testFlag    = flag.Bool("test", false, "run in test mode (no TUI, no Telegram)")
 )
 
@@ -69,7 +71,7 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 
 	f, err := os.OpenFile("responses.txt", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
-		fmt.Printf("Error opening responses file: %v\n", err)
+		utils.DebugPrint("Error opening responses file: %v\n", err)
 		return
 	}
 	defer f.Close()
@@ -104,6 +106,7 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 			if !ok {
 				continue
 			}
+			utils.DebugPrint("[agent] received user message: %s\n", content)
 
 			// Detect scheduled task firings (⏰ prefix) — log them but
 			// don't persist to conversation history (ephemeral).
@@ -163,6 +166,11 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 			}
 
 			if response != "" {
+				// Broadcast the final assistant reply to web clients (no-op otherwise).
+				if utils.ResponseHook != nil {
+					utils.ResponseHook(response)
+				}
+
 				responses++
 				currentCount := responses
 				timestamp := time.Now().Format("2006-01-02 15:04:05")
@@ -170,7 +178,7 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 					timestamp, content, response, strings.Repeat("-", 40))
 
 				if _, err := f.WriteString(logEntry); err != nil {
-					fmt.Printf("Error writing to file: %v\n", err)
+					utils.DebugPrint("Error writing to file: %v\n", err)
 				}
 
 				if utils.PrintHook == nil {
@@ -190,8 +198,18 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 	}
 }
 
+// debugLogWriter routes the standard logger through DebugPrint so log output
+// never writes directly to the terminal while the TUI owns the screen.
+type debugLogWriter struct{}
+
+func (debugLogWriter) Write(p []byte) (int, error) {
+	utils.DebugPrint("%s", string(p))
+	return len(p), nil
+}
+
 func main() {
 	flag.Parse()
+	log.SetOutput(debugLogWriter{})
 	start := time.Now()
 
 	fmt.Println("Initializing database...")
@@ -222,14 +240,14 @@ func main() {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigs
-		fmt.Println("\nShutting down...")
+		utils.DebugPrint("\nShutting down...\n")
 		cancel()
 		select {
 		case <-sigs:
-			fmt.Println("Force exiting...")
+			utils.DebugPrint("Force exiting...\n")
 			os.Exit(1)
 		case <-time.After(1 * time.Second):
-			fmt.Println("Shutdown timeout, force exiting...")
+			utils.DebugPrint("Shutdown timeout, force exiting...\n")
 			os.Exit(1)
 		}
 	}()
@@ -259,6 +277,17 @@ func main() {
 		fmt.Println("Telegram bot goroutine started.")
 	}
 
+	// Start WebSocket server if --web flag is set
+	if *flagWeb {
+		webServer := utils.NewWebServer(eventsChannels, db)
+		webServer.Model = *flagModel
+		webServer.SetupHooks() // Wire up hooks to broadcast
+		wg.Go(func() {
+			webServer.Start(ctx)
+		})
+		fmt.Println("WebSocket server started.")
+	}
+
 	// Start TUI if appropriate
 	useTUI := false
 	if *flagTUI {
@@ -268,10 +297,10 @@ func main() {
 	}
 
 	if useTUI {
+		fmt.Println("TUI started.")
 		wg.Go(func() {
 			tui.RunTUI(ctx, cancel, db, eventsChannels, responseCh, flagModel)
 		})
-		fmt.Println("TUI started.")
 	}
 
 	wg.Wait()

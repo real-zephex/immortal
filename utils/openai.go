@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 )
 
 var openaiClient openai.Client
-var currentModel string
+var currentModel atomic.Value // stores the active model name (string)
 
 const SystemPrompt = `You are an autonomous agent operating in a persistent Go runtime. You have access to the following tools and capabilities.
 
@@ -36,6 +37,7 @@ Telegram-specific tools (only available when communicating over Telegram):
 
 Behavior and constraints:
 - Your conversation history is persisted in SQLite and restored on restart. Treat it as continuous across sessions.
+- The bash_tool runs non-interactively with no TTY and stdin attached to /dev/null; commands cannot prompt for input or passwords. For privileged commands use 'sudo -n'; if that fails because a password is required, explain to the user that passwordless sudo must be configured rather than retrying interactive prompts. Do not launch interactive programs (editors, pagers, ssh password prompts, etc.).
 - When a scheduled task fires, you see it as "⏰ <task description>". Process it like any user request, but the response and tool calls from scheduled runs are ephemeral — they are not saved to conversation history.
 - When replying, your response goes back to the user through the same channel (file output or Telegram chat).
 - Files you create are written to the working directory on the server.
@@ -65,8 +67,14 @@ func InitOpenAIClient(baseURL, model string) error {
 		option.WithBaseURL(baseURL),
 	)
 	openaiClient = client
-	currentModel = model
+	SetModel(model)
 	return nil
+}
+
+// SetModel updates the model used for subsequent LLM requests. It is safe to
+// call from any goroutine (e.g. the TUI's /model command).
+func SetModel(model string) {
+	currentModel.Store(model)
 }
 
 var (
@@ -74,7 +82,7 @@ var (
 		OfFunction: &openai.ChatCompletionFunctionToolParam{
 			Function: openai.FunctionDefinitionParam{
 				Name:        "bash_tool",
-				Description: openai.String("Run bash commands using this tool"),
+				Description: openai.String("Run bash commands using this tool. Non-interactive: no TTY or stdin; use sudo -n for privileged commands."),
 				Parameters: openai.FunctionParameters{
 					"type": "object",
 					"properties": map[string]any{
@@ -481,13 +489,14 @@ func OpenAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 
 func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCompletionMessageParamUnion, tools []openai.ChatCompletionToolUnionParam) string {
 	// maxToolIterations := 40
+	convID := GetWebConvID(ctx)
 
 	for {
 		chatCompletion, err := openaiClient.Chat.Completions.New(
 			ctx,
 			openai.ChatCompletionNewParams{
 				Messages:          *localMessages,
-				Model:             currentModel,
+				Model:             currentModel.Load().(string),
 				Tools:             tools,
 				ParallelToolCalls: openai.Bool(true),
 				ReasoningEffort:   "medium",
@@ -498,6 +507,9 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 				PrintHook(fmt.Sprintf("[ERROR] %v\n", err))
 			} else {
 				DebugPrint("[ERROR] %v\n", err)
+			}
+			if convID != "" && WebHook != nil {
+				WebHook.Broadcast(Envelope{Type: "error", Content: fmt.Sprintf("%v", err), ConversationID: convID})
 			}
 			return ""
 		}
@@ -514,6 +526,9 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 		// Display intermediate content when there are tool calls
 		if IntermediateHook != nil && chatCompletion.Choices[0].Message.Content != "" {
 			IntermediateHook(chatCompletion.Choices[0].Message.Content)
+		}
+		if convID != "" && WebHook != nil && chatCompletion.Choices[0].Message.Content != "" {
+			WebHook.Broadcast(Envelope{Type: "intermediate", Content: chatCompletion.Choices[0].Message.Content, ConversationID: convID})
 		}
 
 		DebugPrint("===Tool Calls===\n")
@@ -537,8 +552,14 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 			if StatusHook != nil {
 				StatusHook(fmt.Sprintf("⚡ %s", summary))
 			}
+			if convID != "" && WebHook != nil {
+				WebHook.Broadcast(Envelope{Type: "status", Content: fmt.Sprintf("⚡ %s", summary), ConversationID: convID})
+			}
 			if PrintHook != nil {
 				PrintHook(fmt.Sprintf("TOOL:%s|||%s|||%s\n", toolName, summary, details))
+			}
+			if convID != "" && WebHook != nil {
+				WebHook.Broadcast(Envelope{Type: "tool_call", Tool: toolName, Summary: summary, Details: details, ConversationID: convID})
 			}
 
 			toolResult, err := ExecuteTool(toolName, toolArguments)
