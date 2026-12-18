@@ -136,7 +136,7 @@ State is stored in SQLite at `~/.immortal-agent.db`. Conversations are partition
 ## Tools
 
 ### Core Tools
-- `bash_tool`: Run local commands with 30s timeout.
+- `bash_tool`: Run local commands with 30s timeout. Non-interactive (new session, no controlling terminal or stdin); use `sudo -n` and configure `NOPASSWD` if privileged commands need a password.
 - `spawn_agents`: Parallelize tasks using sub-agents.
 - `web_search`: Search via Jina (`JINA_API_KEY` required).
 - `url_fetch`: Read URL content via Jina.

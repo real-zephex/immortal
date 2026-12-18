@@ -37,6 +37,7 @@ Telegram-specific tools (only available when communicating over Telegram):
 
 Behavior and constraints:
 - Your conversation history is persisted in SQLite and restored on restart. Treat it as continuous across sessions.
+- The bash_tool runs non-interactively with no TTY and stdin attached to /dev/null; commands cannot prompt for input or passwords. For privileged commands use 'sudo -n'; if that fails because a password is required, explain to the user that passwordless sudo must be configured rather than retrying interactive prompts. Do not launch interactive programs (editors, pagers, ssh password prompts, etc.).
 - When a scheduled task fires, you see it as "⏰ <task description>". Process it like any user request, but the response and tool calls from scheduled runs are ephemeral — they are not saved to conversation history.
 - When replying, your response goes back to the user through the same channel (file output or Telegram chat).
 - Files you create are written to the working directory on the server.
@@ -81,7 +82,7 @@ var (
 		OfFunction: &openai.ChatCompletionFunctionToolParam{
 			Function: openai.FunctionDefinitionParam{
 				Name:        "bash_tool",
-				Description: openai.String("Run bash commands using this tool"),
+				Description: openai.String("Run bash commands using this tool. Non-interactive: no TTY or stdin; use sudo -n for privileged commands."),
 				Parameters: openai.FunctionParameters{
 					"type": "object",
 					"properties": map[string]any{

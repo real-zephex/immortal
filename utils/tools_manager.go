@@ -156,6 +156,24 @@ func urlSearch(args map[string]any) (string, error) {
 	return string(body), nil
 }
 
+// nonInteractiveEnv returns os.Environ() with the given keys replaced, so
+// subprocesses fail fast instead of trying to prompt on a terminal.
+func nonInteractiveEnv(overrides map[string]string) []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+len(overrides))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if _, ok := overrides[key]; ok {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for key, value := range overrides {
+		out = append(out, key+"="+value)
+	}
+	return out
+}
+
 func executeBash(args map[string]any) (string, error) {
 	command, _ := args["command"].(string)
 	reason, _ := args["reason"].(string)
@@ -165,7 +183,20 @@ func executeBash(args map[string]any) (string, error) {
 	}
 
 	cmd := exec.Command("bash", "-c", command)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Setsid puts the command in a new session with no controlling terminal,
+	// so programs cannot open /dev/tty to prompt for passwords or draw over
+	// the TUI. It also creates a new process group (pgid == pid), so the
+	// timeout kill below still reaches every descendant.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdin = nil
+	cmd.Env = nonInteractiveEnv(map[string]string{
+		"TERM":                "dumb",
+		"DEBIAN_FRONTEND":     "noninteractive",
+		"GIT_TERMINAL_PROMPT": "0",
+		"GIT_PAGER":           "cat",
+		"PAGER":               "cat",
+		"SSH_ASKPASS_REQUIRE": "never",
+	})
 
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
@@ -194,28 +225,38 @@ func executeBash(args map[string]any) (string, error) {
 
 	// Kill entire process group on timeout
 	timer := time.AfterFunc(30*time.Second, func() {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	})
 
-	// Collect output in goroutine so we can unblock by closing read ends
-	outputDone := make(chan struct{})
-	var outputBuf bytes.Buffer
+	// Drain stdout and stderr concurrently so neither pipe can fill and
+	// deadlock the child while we are waiting on the other stream.
+	var stdoutBuf, stderrBuf bytes.Buffer
+	var copyWg sync.WaitGroup
+	copyWg.Add(2)
 	go func() {
-		io.Copy(&outputBuf, stdoutR)
-		io.Copy(&outputBuf, stderrR)
-		close(outputDone)
+		defer copyWg.Done()
+		_, _ = io.Copy(&stdoutBuf, stdoutR)
+	}()
+	go func() {
+		defer copyWg.Done()
+		_, _ = io.Copy(&stderrBuf, stderrR)
 	}()
 
-	// Wait for process and output collection
 	waitErr := cmd.Wait()
 	timer.Stop()
 
-	// Force-close read ends to unblock io.Copy if process was killed
+	// Force-close read ends to unblock io.Copy if a descendant kept them open
 	stdoutR.Close()
 	stderrR.Close()
-	<-outputDone
+	copyWg.Wait()
 
-	output := outputBuf.String()
+	output := stdoutBuf.String()
+	if stderrOut := stderrBuf.String(); stderrOut != "" {
+		if output != "" && !strings.HasSuffix(output, "\n") {
+			output += "\n"
+		}
+		output += stderrOut
+	}
 
 	if waitErr != nil {
 		if output != "" {

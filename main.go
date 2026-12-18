@@ -71,7 +71,7 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 
 	f, err := os.OpenFile("responses.txt", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
-		fmt.Printf("Error opening responses file: %v\n", err)
+		utils.DebugPrint("Error opening responses file: %v\n", err)
 		return
 	}
 	defer f.Close()
@@ -106,7 +106,7 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 			if !ok {
 				continue
 			}
-			log.Printf("[agent] received user message: %s", content)
+			utils.DebugPrint("[agent] received user message: %s\n", content)
 
 			// Detect scheduled task firings (⏰ prefix) — log them but
 			// don't persist to conversation history (ephemeral).
@@ -178,7 +178,7 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 					timestamp, content, response, strings.Repeat("-", 40))
 
 				if _, err := f.WriteString(logEntry); err != nil {
-					fmt.Printf("Error writing to file: %v\n", err)
+					utils.DebugPrint("Error writing to file: %v\n", err)
 				}
 
 				if utils.PrintHook == nil {
@@ -198,8 +198,18 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 	}
 }
 
+// debugLogWriter routes the standard logger through DebugPrint so log output
+// never writes directly to the terminal while the TUI owns the screen.
+type debugLogWriter struct{}
+
+func (debugLogWriter) Write(p []byte) (int, error) {
+	utils.DebugPrint("%s", string(p))
+	return len(p), nil
+}
+
 func main() {
 	flag.Parse()
+	log.SetOutput(debugLogWriter{})
 	start := time.Now()
 
 	fmt.Println("Initializing database...")
@@ -230,14 +240,14 @@ func main() {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigs
-		fmt.Println("\nShutting down...")
+		utils.DebugPrint("\nShutting down...\n")
 		cancel()
 		select {
 		case <-sigs:
-			fmt.Println("Force exiting...")
+			utils.DebugPrint("Force exiting...\n")
 			os.Exit(1)
 		case <-time.After(1 * time.Second):
-			fmt.Println("Shutdown timeout, force exiting...")
+			utils.DebugPrint("Shutdown timeout, force exiting...\n")
 			os.Exit(1)
 		}
 	}()
@@ -287,10 +297,10 @@ func main() {
 	}
 
 	if useTUI {
+		fmt.Println("TUI started.")
 		wg.Go(func() {
 			tui.RunTUI(ctx, cancel, db, eventsChannels, responseCh, flagModel)
 		})
-		fmt.Println("TUI started.")
 	}
 
 	wg.Wait()

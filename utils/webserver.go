@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -105,7 +104,7 @@ func (ws *WebServer) Start(ctx context.Context) {
 		srv.Shutdown(shutdownCtx)
 	}()
 
-	fmt.Println("Web server started on http://localhost:8080")
+	DebugPrint("Web server started on http://localhost:8080\n")
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Printf("Web server error: %v", err)
 	}
