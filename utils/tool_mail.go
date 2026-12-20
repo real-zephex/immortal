@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,10 +14,12 @@ import (
 )
 
 const (
-	agentMailBaseURL = "https://api.agentmail.to/v0"
-	maxMailTextLen   = 4000
-	maxMailHTMLLen   = 4000
+	maxMailTextLen = 4000
+	maxMailHTMLLen = 4000
 )
+
+// Overridable in tests.
+var agentMailBaseURL = "https://api.agentmail.to/v0"
 
 // --- API types ---
 
@@ -141,13 +144,16 @@ func mailURL(path string) string {
 	return joined
 }
 
-func newMailRequest(path, method string, body io.Reader) (*http.Request, error) {
+func newMailRequest(ctx context.Context, path, method string, body io.Reader) (*http.Request, error) {
 	apiKey, err := getAgentMailAPIKey()
 	if err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	req, err := http.NewRequest(method, mailURL(path), body)
+	req, err := http.NewRequestWithContext(ctx, method, mailURL(path), body)
 	if err != nil {
 		return nil, fmt.Errorf("error creating AgentMail request: %v", err)
 	}
@@ -159,9 +165,9 @@ func newMailRequest(path, method string, body io.Reader) (*http.Request, error) 
 }
 
 func mailDo(req *http.Request) (*http.Response, error) {
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("error making AgentMail request: %v", err)
+		return nil, fmt.Errorf("error making AgentMail request: %w", err)
 	}
 	return resp, nil
 }
@@ -198,14 +204,14 @@ func optionalStringArg(args map[string]any, key string) string {
 
 // --- API calls ---
 
-func getThreads() (ThreadsResponse, error) {
+func getThreads(ctx context.Context) (ThreadsResponse, error) {
 	inbox, err := getInboxName()
 	if err != nil {
 		return ThreadsResponse{}, err
 	}
 
 	path := fmt.Sprintf("inboxes/%s/threads", url.QueryEscape(inbox))
-req, err := newMailRequest(path, "GET", nil)
+	req, err := newMailRequest(ctx, path, "GET", nil)
 	if err != nil {
 		return ThreadsResponse{}, err
 	}
@@ -215,6 +221,10 @@ req, err := newMailRequest(path, "GET", nil)
 		return ThreadsResponse{}, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ThreadsResponse{}, fmt.Errorf("list threads failed with status %d", resp.StatusCode)
+	}
 
 	var result ThreadsResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
@@ -223,14 +233,14 @@ req, err := newMailRequest(path, "GET", nil)
 	return result, nil
 }
 
-func getIndividualThread(threadID string) (Thread, error) {
+func getIndividualThread(ctx context.Context, threadID string) (Thread, error) {
 	inbox, err := getInboxName()
 	if err != nil {
 		return Thread{}, err
 	}
 
 	path := fmt.Sprintf("inboxes/%s/threads/%s", url.QueryEscape(inbox), url.QueryEscape(threadID))
-req, err := newMailRequest(path, "GET", nil)
+	req, err := newMailRequest(ctx, path, "GET", nil)
 	if err != nil {
 		return Thread{}, err
 	}
@@ -241,6 +251,10 @@ req, err := newMailRequest(path, "GET", nil)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return Thread{}, fmt.Errorf("get thread failed with status %d", resp.StatusCode)
+	}
+
 	var thread Thread
 	if err := json.NewDecoder(resp.Body).Decode(&thread); err != nil {
 		return Thread{}, err
@@ -248,7 +262,7 @@ req, err := newMailRequest(path, "GET", nil)
 	return thread, nil
 }
 
-func sendEmail(to, subject, text, html string) (SendMessageResponse, error) {
+func sendEmail(ctx context.Context, to, subject, text, html string) (SendMessageResponse, error) {
 	inbox, err := getInboxName()
 	if err != nil {
 		return SendMessageResponse{}, err
@@ -266,7 +280,7 @@ func sendEmail(to, subject, text, html string) (SendMessageResponse, error) {
 	}
 
 	path := fmt.Sprintf("inboxes/%s/messages/send", url.QueryEscape(inbox))
-req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
+	req, err := newMailRequest(ctx, path, http.MethodPost, bytes.NewReader(data))
 	if err != nil {
 		return SendMessageResponse{}, err
 	}
@@ -277,7 +291,7 @@ req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return SendMessageResponse{}, fmt.Errorf("send failed with status %d", resp.StatusCode)
 	}
 
@@ -288,7 +302,7 @@ req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
 	return result, nil
 }
 
-func replyToMessage(messageID, to, text, html, replyTo string) (SendMessageResponse, error) {
+func replyToMessage(ctx context.Context, messageID, to, text, html, replyTo string) (SendMessageResponse, error) {
 	inbox, err := getInboxName()
 	if err != nil {
 		return SendMessageResponse{}, err
@@ -306,7 +320,7 @@ func replyToMessage(messageID, to, text, html, replyTo string) (SendMessageRespo
 	}
 
 	path := fmt.Sprintf("inboxes/%s/messages/%s/reply", url.QueryEscape(inbox), url.QueryEscape(messageID))
-req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
+	req, err := newMailRequest(ctx, path, http.MethodPost, bytes.NewReader(data))
 	if err != nil {
 		return SendMessageResponse{}, err
 	}
@@ -317,7 +331,7 @@ req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return SendMessageResponse{}, fmt.Errorf("reply failed with status %d", resp.StatusCode)
 	}
 
@@ -328,7 +342,7 @@ req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
 	return result, nil
 }
 
-func forwardMessage(messageID, to string) (SendMessageResponse, error) {
+func forwardMessage(ctx context.Context, messageID, to string) (SendMessageResponse, error) {
 	inbox, err := getInboxName()
 	if err != nil {
 		return SendMessageResponse{}, err
@@ -341,7 +355,7 @@ func forwardMessage(messageID, to string) (SendMessageResponse, error) {
 	}
 
 	path := fmt.Sprintf("inboxes/%s/messages/%s/forward", url.QueryEscape(inbox), url.QueryEscape(messageID))
-req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
+	req, err := newMailRequest(ctx, path, http.MethodPost, bytes.NewReader(data))
 	if err != nil {
 		return SendMessageResponse{}, err
 	}
@@ -352,7 +366,7 @@ req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return SendMessageResponse{}, fmt.Errorf("forward failed with status %d", resp.StatusCode)
 	}
 
@@ -363,14 +377,14 @@ req, err := newMailRequest(path, http.MethodPost, bytes.NewReader(data))
 	return result, nil
 }
 
-func deleteThread(threadID string) error {
+func deleteThread(ctx context.Context, threadID string) error {
 	inbox, err := getInboxName()
 	if err != nil {
 		return err
 	}
 
 	path := fmt.Sprintf("inboxes/%s/threads/%s", url.QueryEscape(inbox), url.QueryEscape(threadID))
-req, err := newMailRequest(path, http.MethodDelete, nil)
+	req, err := newMailRequest(ctx, path, http.MethodDelete, nil)
 	if err != nil {
 		return err
 	}
@@ -381,7 +395,7 @@ req, err := newMailRequest(path, http.MethodDelete, nil)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusAccepted {
+	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
 
@@ -481,47 +495,47 @@ func parseMailRequest(args map[string]any) (mailRequest, error) {
 
 // --- executor ---
 
-func executeMail(req mailRequest) mailResult {
+func executeMail(ctx context.Context, req mailRequest) mailResult {
 	res := mailResult{Request: req}
 
 	switch req.Action {
 	case "get_threads":
-		threads, err := getThreads()
+		threads, err := getThreads(ctx)
 		if err != nil {
 			res.ExecutionErr = err.Error()
 			return res
 		}
 		res.Threads = threads.Threads
 	case "get_thread":
-		thread, err := getIndividualThread(req.ThreadID)
+		thread, err := getIndividualThread(ctx, req.ThreadID)
 		if err != nil {
 			res.ExecutionErr = err.Error()
 			return res
 		}
 		res.Thread = &thread
 	case "send_email":
-		sendResult, err := sendEmail(req.To, req.Subject, req.Text, req.HTML)
+		sendResult, err := sendEmail(ctx, req.To, req.Subject, req.Text, req.HTML)
 		if err != nil {
 			res.ExecutionErr = err.Error()
 			return res
 		}
 		res.MessageResult = &sendResult
 	case "reply_to_message":
-		sendResult, err := replyToMessage(req.MessageID, req.To, req.Text, req.HTML, req.ReplyTo)
+		sendResult, err := replyToMessage(ctx, req.MessageID, req.To, req.Text, req.HTML, req.ReplyTo)
 		if err != nil {
 			res.ExecutionErr = err.Error()
 			return res
 		}
 		res.MessageResult = &sendResult
 	case "forward_message":
-		sendResult, err := forwardMessage(req.MessageID, req.To)
+		sendResult, err := forwardMessage(ctx, req.MessageID, req.To)
 		if err != nil {
 			res.ExecutionErr = err.Error()
 			return res
 		}
 		res.MessageResult = &sendResult
 	case "delete_thread":
-		if err := deleteThread(req.ThreadID); err != nil {
+		if err := deleteThread(ctx, req.ThreadID); err != nil {
 			res.ExecutionErr = err.Error()
 			return res
 		}

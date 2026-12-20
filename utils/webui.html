@@ -593,6 +593,7 @@ const state = {
   reconnectAttempt: 0,
   reconnectTimer: null,
   pendingNew: false,
+  resync: false,
   status: null,
   stick: true,
   unseen: 0,
@@ -708,6 +709,7 @@ function chatFor(id){
       loaded: false,
       requesting: false,
       running: false,
+      queueDepth: 0,
       unread: false,
       activity: [],
       startedAt: null,
@@ -1087,6 +1089,7 @@ function renderHistoryFor(convId, params){
   chat.loaded = true;
   chat.requesting = false;
   chat.running = false;
+  chat.queueDepth = 0;
   const firstTimed = chat.entries.find((entry) => entry.time);
   if(!chat.startedAt && firstTimed){
     chat.startedAt = firstTimed.time;
@@ -1194,8 +1197,9 @@ function updateFacts(){
   const running = chat ? chat.running : false;
   $('runState').textContent = running ? 'running' : 'idle';
   $('runDot').className = 'dot ' + (running ? 'busy' : 'on');
+  const queueNote = chat && chat.queueDepth > 0 ? ' · ' + chat.queueDepth + ' queued' : '';
   $('runDetail').textContent = running
-    ? (chat && chat.lastEvent ? chat.lastEvent : 'Agent is working.')
+    ? (chat && chat.lastEvent ? chat.lastEvent : 'Agent is working.') + queueNote
     : 'No active run.';
   $('stateItem').classList.toggle('state-running', running);
   $('tState').textContent = running ? 'running' : 'idle';
@@ -1211,7 +1215,8 @@ function updateWorking(){
   const running = !!(chat && chat.running);
   workingEl.classList.toggle('hidden', !running);
   if(running){
-    workingText.textContent = chat.lastEvent ? chat.lastEvent : 'immortal is working';
+    const queueNote = chat.queueDepth > 0 ? ' · ' + chat.queueDepth + ' queued' : '';
+    workingText.textContent = (chat.lastEvent ? chat.lastEvent : 'immortal is working') + queueNote;
   }
   stopBtn.classList.toggle('hidden', !running);
   updateFacts();
@@ -1536,6 +1541,8 @@ function connect(){
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.addEventListener('open', () => {
     state.reconnectAttempt = 0;
+    state.resync = true;
+    for(const chat of state.chats.values()) chat.requesting = false;
     setConnection('online');
     refreshStatus();
     sendWS({type:'list_conversations'});
@@ -1574,7 +1581,12 @@ function handleMessage(msg){
     ensureActiveConversation();
     if(state.activeId){
       const chat = chatFor(state.activeId);
-      if(!chat.loaded && !chat.requesting){
+      // On reconnect (or first load), always ask for canonical history and
+      // run_state so stale local tool traces and dropped queued messages are
+      // replaced by the server's authoritative view.
+      const needsSync = state.resync || !chat.loaded;
+      state.resync = false;
+      if(needsSync && !chat.requesting){
         chat.requesting = true;
         sendWS({type:'select_conversation', conversation_id:state.activeId});
       } else if(chat.loaded){
@@ -1626,6 +1638,9 @@ function handleMessage(msg){
     const chat = chatFor(msg.conversation_id);
     chat.entries = [];
     chat.loaded = true;
+    chat.requesting = false;
+    chat.running = false;
+    chat.queueDepth = 0;
     chat.activity = [];
     chat.lastEvent = '';
     if(isActive(msg.conversation_id)){
@@ -1663,8 +1678,32 @@ function handleMessage(msg){
   if(!convId) return;
   const chat = chatFor(convId);
 
+  if(type === 'queue_cleared'){
+    const ids = new Set(Array.isArray(msg.ids) ? msg.ids : []);
+    if(ids.size){
+      chat.entries = chat.entries.filter((entry) => !(entry.kind === 'user' && entry.id && ids.has(entry.id)));
+      chat.queueDepth = 0;
+      chat.lastEvent = 'queued messages dropped';
+      if(isActive(convId)){
+        renderConversation(convId);
+      } else {
+        renderConvList();
+      }
+    }
+    return;
+  }
+
+  if(type === 'queue_error'){
+    addEntry(convId, makeEntry('error', {text: msg.content || 'Queue is full.'}));
+    chat.lastEvent = 'queue full';
+    toast(msg.content || 'Queue is full');
+    if(isActive(convId)) updateWorking();
+    else renderConvList();
+    return;
+  }
+
   if(type === 'user'){
-    addEntry(convId, makeEntry('user', {text: msg.content || ''}));
+    addEntry(convId, makeEntry('user', {id: msg.id || '', text: msg.content || ''}));
     chat.running = true;
     chat.lastEvent = 'agent is working';
     if(isActive(convId)) updateWorking();
@@ -1704,10 +1743,12 @@ function handleMessage(msg){
   if(type === 'run_state'){
     const running = msg.content === 'running';
     chat.running = running;
+    chat.queueDepth = Number(msg.queue_depth) || 0;
     if(running){
-      chat.lastEvent = 'agent is working';
+      chat.lastEvent = chat.queueDepth > 0 ? 'agent is working · ' + chat.queueDepth + ' queued' : 'agent is working';
       logActivity(convId, 'run started', 'run');
     } else {
+      chat.queueDepth = 0;
       chat.lastEvent = 'run finished';
       logActivity(convId, 'run finished', 'run');
       if(isActive(convId)) updateWorking();

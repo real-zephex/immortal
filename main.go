@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/openai/openai-go/v3"
 	"golang.org/x/term"
 )
 
@@ -88,6 +87,8 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 		}
 	}
 
+	store := utils.NewChannelConversationStore(db, "default")
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -108,30 +109,12 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 			}
 			utils.DebugPrint("[agent] received user message: %s\n", content)
 
-			// Detect scheduled task firings (⏰ prefix) — log them but
-			// don't persist to conversation history (ephemeral).
+			// Scheduled task firings (⏰ prefix) are ephemeral and not persisted.
 			isScheduled := strings.HasPrefix(content, "⏰ ")
 
-			// Load full conversation from DB
-			params := utils.LoadConversation(db, "default")
-			if params == nil {
-				params = make([]openai.ChatCompletionMessageParamUnion, 0, 100)
-				params = append(params, openai.SystemMessage(utils.SystemPrompt))
-			}
-
-			// For scheduled tasks, snapshot history instead of mutating it
-			var snap []openai.ChatCompletionMessageParamUnion
-			if isScheduled {
-				snap = make([]openai.ChatCompletionMessageParamUnion, len(params))
-				copy(snap, params)
-				snap = append(snap, openai.UserMessage(content))
-				params = snap
-			} else {
-				params = append(params, openai.UserMessage(content))
-			}
-
-			// Per-task cancellation: ESC in TUI sends to AbortCh, which cancels taskCtx
-			originalLen := len(params)
+			// Legacy/background task cancellation: AbortCh cancels taskCtx for
+			// callers that still use this event path (TUI chat runs use the
+			// shared conversation manager instead).
 			taskCtx, taskCancel := context.WithCancel(ctx)
 			done := make(chan struct{})
 			aborted := make(chan struct{})
@@ -144,33 +127,23 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 				}
 			}()
 
-			response := func() (r string) {
-				defer func() {
-					close(done)
-					taskCancel()
-					if rec := recover(); rec != nil {
-						errMsg := fmt.Sprintf("panic: %v", rec)
-						utils.DebugPrint("[PANIC] %s\n", errMsg)
-						r = ""
-					}
-				}()
-				return utils.OpenAIManager(taskCtx, &params)
-			}()
+			result := utils.RunTurn(taskCtx, utils.TurnRequest{
+				ConversationID: "default",
+				Prompt:         content,
+				Ephemeral:      isScheduled,
+				Store:          store,
+				Observer:       utils.HookObserver(),
+			})
 
+			close(done)
+			taskCancel()
 			select {
 			case <-aborted:
-				if !isScheduled {
-					params = params[:originalLen]
-				}
 			default:
 			}
 
+			response := result.Response
 			if response != "" {
-				// Broadcast the final assistant reply to web clients (no-op otherwise).
-				if utils.ResponseHook != nil {
-					utils.ResponseHook(response)
-				}
-
 				responses++
 				currentCount := responses
 				timestamp := time.Now().Format("2006-01-02 15:04:05")
@@ -184,15 +157,10 @@ func runAgent(wg *sync.WaitGroup, ctx context.Context, events <-chan utils.Event
 				if utils.PrintHook == nil {
 					utils.DebugPrint("Processed task: %s (Total: %d)\n", content, currentCount)
 				}
-
-				// Persist full conversation — skip for scheduled task firings
-				if !isScheduled {
-					utils.SaveConversation(db, "default", params)
-				}
 			}
 
 			// Always signal completion to TUI so thinking indicator clears,
-			// even on empty response (error/empty/panic cases).
+			// even on empty response (error/empty/cancel/panic cases).
 			signalCompletion(response)
 		}
 	}
@@ -221,6 +189,7 @@ func main() {
 	if *flagClear {
 		fmt.Println("Clearing all conversation history...")
 		utils.ClearConversations(db)
+		_ = utils.ClearWebConversations(db)
 		fmt.Println("Done.")
 		return
 	}
@@ -265,6 +234,15 @@ func main() {
 	utils.AbortCh = make(chan struct{})
 	utils.InitLocalScheduler(eventsChannels)
 
+	// One shared conversation runtime serves both the TUI and the web UI.
+	manager := utils.NewWebManager(db)
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutdownCancel()
+		manager.Shutdown(shutdownCtx)
+	}()
+
 	go PushToChannelA(ctx, eventsChannels, &wg)
 
 	go runAgent(&wg, ctx, eventsChannels, db, responseCh)
@@ -279,9 +257,8 @@ func main() {
 
 	// Start WebSocket server if --web flag is set
 	if *flagWeb {
-		webServer := utils.NewWebServer(eventsChannels, db)
+		webServer := utils.NewWebServerWithManager(eventsChannels, db, manager)
 		webServer.Model = *flagModel
-		webServer.SetupHooks() // Wire up hooks to broadcast
 		wg.Go(func() {
 			webServer.Start(ctx)
 		})
@@ -299,11 +276,14 @@ func main() {
 	if useTUI {
 		fmt.Println("TUI started.")
 		wg.Go(func() {
-			tui.RunTUI(ctx, cancel, db, eventsChannels, responseCh, flagModel)
+			tui.RunTUI(ctx, cancel, db, manager, eventsChannels, responseCh, flagModel)
 		})
 	}
 
 	wg.Wait()
+	finalShutdownCtx, finalShutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	manager.Shutdown(finalShutdownCtx)
+	finalShutdownCancel()
 	end := time.Since(start)
 	fmt.Printf("Total time: %v\n", end)
 	fmt.Println("Total Responses:", responses)

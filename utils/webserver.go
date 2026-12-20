@@ -36,9 +36,11 @@ import (
 //   {"type":"tool_call","id":"...","tool":"...","summary":"...","details":"...","conversation_id":"..."}
 //   {"type":"tool_result","id":"...","tool":"...","content":"...","conversation_id":"..."}
 //   {"type":"status","content":"...","conversation_id":"..."}
-//   {"type":"run_state","content":"running|idle","conversation_id":"..."}
+//   {"type":"run_state","content":"running|idle","queue_depth":2,"conversation_id":"..."}
 //   {"type":"assistant","content":"...","conversation_id":"..."}
 //   {"type":"error","content":"...","conversation_id":"..."}
+//   {"type":"queue_error","id":"...","content":"...","conversation_id":"..."}
+//   {"type":"queue_cleared","ids":["..."],"conversation_id":"..."}
 // ------------------------------------------------------------------------------
 
 const (
@@ -46,12 +48,27 @@ const (
 	wsWriteBuffer = 1024
 	wsChannel     = "default" // same channel as TUI
 	wsPort        = ":8080"
+
+	defaultPingInterval = 25 * time.Second
+	defaultPongWait     = 60 * time.Second
+	defaultWriteWait    = 10 * time.Second
 )
 
 // wsClient represents a single connected browser.
 type wsClient struct {
-	conn *websocket.Conn
-	send chan []byte
+	conn      *websocket.Conn
+	send      chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *wsClient) shutdown() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
+	})
 }
 
 // wsWebServer holds all state for the web mode.
@@ -65,6 +82,10 @@ type WebServer struct {
 	ctx       context.Context
 	startedAt time.Time
 
+	pingInterval time.Duration
+	pongWait     time.Duration
+	writeWait    time.Duration
+
 	upgrader websocket.Upgrader
 }
 
@@ -73,33 +94,55 @@ type Envelope struct {
 	Type           string            `json:"type"`
 	Content        string            `json:"content,omitempty"`
 	ID             string            `json:"id,omitempty"`
+	IDs            []string          `json:"ids,omitempty"`
 	Tool           string            `json:"tool,omitempty"`
 	Summary        string            `json:"summary,omitempty"`
 	Details        string            `json:"details,omitempty"`
 	ConversationID string            `json:"conversation_id,omitempty"`
 	Conversations  []WebConversation `json:"conversations,omitempty"`
+	QueueDepth     int               `json:"queue_depth,omitempty"`
 }
 
 //go:embed webui.html
 var indexHTML []byte
 
-// NewWebServer creates a WebServer that writes user messages into events.
+// NewWebServer creates a WebServer with its own conversation manager.
 func NewWebServer(events chan<- Event, db *sql.DB) *WebServer {
+	ws := newWebServer(events, db)
+	ws.manager = NewWebManager(db, ws)
+	return ws
+}
+
+// NewWebServerWithManager creates a WebServer that shares an existing
+// conversation manager (used so the TUI and web UI share queues and chats).
+func NewWebServerWithManager(events chan<- Event, db *sql.DB, manager *WebManager) *WebServer {
+	ws := newWebServer(events, db)
+	if manager == nil {
+		manager = NewWebManager(db)
+	}
+	ws.manager = manager
+	manager.mu.Lock()
+	manager.broadcaster = ws
+	manager.mu.Unlock()
+	return ws
+}
+
+func newWebServer(events chan<- Event, db *sql.DB) *WebServer {
 	return &WebServer{
-		clients:   make(map[*wsClient]bool),
-		events:    events,
-		db:        db,
-		manager:   NewWebManager(db),
-		startedAt: time.Now(),
+		clients:      make(map[*wsClient]bool),
+		events:       events,
+		db:           db,
+		startedAt:    time.Now(),
+		pingInterval: defaultPingInterval,
+		pongWait:     defaultPongWait,
+		writeWait:    defaultWriteWait,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
 }
 
-// Start launches the HTTP + WebSocket server and blocks until ctx is cancelled.
-func (ws *WebServer) Start(ctx context.Context) {
-	ws.ctx = ctx
+func (ws *WebServer) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", ws.handleWebSocket)
 	mux.HandleFunc("/api/conversations", ws.handleConversationsAPI)
@@ -113,20 +156,27 @@ func (ws *WebServer) Start(ctx context.Context) {
 		html := strings.ReplaceAll(string(indexHTML), "__MODEL__", ws.Model)
 		w.Write([]byte(html))
 	})
+	return mux
+}
 
+// Start launches the HTTP + WebSocket server and blocks until ctx is cancelled.
+func (ws *WebServer) Start(ctx context.Context) {
+	ws.ctx = ctx
 	srv := &http.Server{
-		Addr:    ":8080",
-		Handler: mux,
+		Addr:    wsPort,
+		Handler: ws.routes(),
 	}
 
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
+		ws.manager.Shutdown(shutdownCtx)
+		ws.closeAllClients()
 		srv.Shutdown(shutdownCtx)
 	}()
 
-	DebugPrint("Web server started on http://localhost:8080\n")
+	DebugPrint("Web server started on http://localhost%s\n", wsPort)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Printf("Web server error: %v", err)
 	}
@@ -145,13 +195,15 @@ func (ws *WebServer) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
 
 	convs, _ := ListWebConversations(ws.db)
 	status := map[string]any{
-		"model":          ws.Model,
-		"uptime_seconds": int64(time.Since(ws.startedAt).Seconds()),
-		"started_at":     ws.startedAt.UTC().Format(time.RFC3339),
-		"pid":            os.Getpid(),
-		"clients":        clients,
-		"conversations":  len(convs),
-		"channel":        "web",
+		"model":           ws.Model,
+		"uptime_seconds":  int64(time.Since(ws.startedAt).Seconds()),
+		"started_at":      ws.startedAt.UTC().Format(time.RFC3339),
+		"pid":             os.Getpid(),
+		"clients":         clients,
+		"conversations":   len(convs),
+		"channel":         "web",
+		"active_runs":     ws.manager.RunningCount(),
+		"queued_messages": ws.manager.QueuedCount(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -263,86 +315,6 @@ func truncateForUI(text string, max int) string {
 	return text[:max] + "\n… (truncated)"
 }
 
-// SetupHooks wires the global hooks to broadcast to WebSocket clients.
-// This should be called after NewWebServer and before starting the agent loop.
-func (ws *WebServer) SetupHooks() {
-	// Save original hooks
-	origPrintHook := PrintHook
-	origStatusHook := StatusHook
-	origIntermediateHook := IntermediateHook
-	origResponseHook := ResponseHook
-	WebHook = ws
-
-	PrintHook = func(text string) {
-		// Also call original hook (for TUI if running)
-		if origPrintHook != nil {
-			origPrintHook(text)
-		}
-		if isWebHookSuppressed() {
-			// multi-chat direct broadcast is handled in openai.go via context, skip duplicate
-			return
-		}
-		convID := CurrentWebConversationID
-		// Parse tool call format and broadcast
-		if strings.HasPrefix(text, "TOOL:") {
-			parts := strings.SplitN(text, "|||", 3)
-			if len(parts) == 3 {
-				tool := strings.TrimPrefix(parts[0], "TOOL:")
-				log.Printf("[web] ⚡ tool_call tool=%s summary=%s conv=%s", tool, parts[1], convID)
-				ws.Broadcast(Envelope{
-					Type:           "tool_call",
-					Tool:           tool,
-					Summary:        parts[1],
-					Details:        parts[2],
-					ConversationID: convID,
-				})
-				return
-			}
-		}
-		log.Printf("[web] status: %s conv=%s", strings.TrimSpace(text), convID)
-		ws.Broadcast(Envelope{Type: "status", Content: text, ConversationID: convID})
-	}
-
-	StatusHook = func(status string) {
-		if origStatusHook != nil {
-			origStatusHook(status)
-		}
-		if isWebHookSuppressed() {
-			return
-		}
-		convID := CurrentWebConversationID
-		log.Printf("[web] status: %s conv=%s", status, convID)
-		ws.Broadcast(Envelope{Type: "status", Content: status, ConversationID: convID})
-	}
-
-	IntermediateHook = func(text string) {
-		if origIntermediateHook != nil {
-			origIntermediateHook(text)
-		}
-		if isWebHookSuppressed() {
-			return
-		}
-		convID := CurrentWebConversationID
-		log.Printf("[web] intermediate: %s conv=%s", text, convID)
-		ws.Broadcast(Envelope{Type: "intermediate", Content: text, ConversationID: convID})
-	}
-
-	ResponseHook = func(text string) {
-		if origResponseHook != nil {
-			origResponseHook(text)
-		}
-		if isWebHookSuppressed() {
-			return
-		}
-		if strings.TrimSpace(text) == "" {
-			return
-		}
-		convID := CurrentWebConversationID
-		log.Printf("[web] ✦ assistant reply: %s conv=%s", text, convID)
-		ws.Broadcast(Envelope{Type: "assistant", Content: text, ConversationID: convID})
-	}
-}
-
 func (ws *WebServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn, err := ws.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -350,25 +322,31 @@ func (ws *WebServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := &wsClient{conn: conn, send: make(chan []byte, 256)}
+	client := &wsClient{
+		conn: conn,
+		send: make(chan []byte, 256),
+		done: make(chan struct{}),
+	}
 	ws.mu.Lock()
 	ws.clients[client] = true
 	clientCount := len(ws.clients)
 	ws.mu.Unlock()
 	log.Printf("[web] client connected (%d active) from %s", clientCount, r.RemoteAddr)
 
-	// On connect, push the conversation list and ensure at least one conversation exists.
+	// Send an initial snapshot immediately so a connecting/reconnecting client
+	// can render canonical history and the current run state without waiting
+	// for a round trip. Clients may still request another conversation.
 	go func() {
-		// ensure at least one conversation
 		convs, _ := ListWebConversations(ws.db)
 		if len(convs) == 0 {
-			c, _ := CreateWebConversation(ws.db, "New chat")
-			convs = []WebConversation{c}
+			if conv, err := CreateWebConversation(ws.db, "New chat"); err == nil {
+				convs = []WebConversation{conv}
+			}
 		}
 		ws.sendConversations(client, convs)
-		// send history for the most recent conversation (client will set active)
 		if len(convs) > 0 {
 			ws.sendHistoryForConv(client, convs[0].ID)
+			ws.sendRunState(client, convs[0].ID)
 		}
 	}()
 
@@ -376,191 +354,305 @@ func (ws *WebServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	go ws.readPump(client)
 }
 
-// writePump drains client.send and writes to the socket.
+// writePump drains client.send, writes to the socket, and sends heartbeats.
+// It is the only goroutine that writes data/control frames to the connection.
 func (ws *WebServer) writePump(c *wsClient) {
-	defer func() {
-		c.conn.Close()
-		ws.mu.Lock()
-		delete(ws.clients, c)
-		ws.mu.Unlock()
-	}()
+	pingInterval := ws.pingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultPingInterval
+	}
+	writeWait := ws.writeWait
+	if writeWait <= 0 {
+		writeWait = defaultWriteWait
+	}
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+	defer ws.removeClient(c)
 
-	for msg := range c.send {
-		c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+	for {
+		select {
+		case msg := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ticker.C:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		case <-c.done:
 			return
 		}
 	}
 }
 
-// readPump reads incoming user messages and dispatches them to the agent.
+// readPump reads incoming client envelopes and renews the read deadline on
+// pongs and any valid message.
 func (ws *WebServer) readPump(c *wsClient) {
-	defer func() {
-		c.conn.Close()
-		ws.mu.Lock()
-		delete(ws.clients, c)
-		clientCount := len(ws.clients)
-		ws.mu.Unlock()
-		close(c.send)
-		log.Printf("[web] client disconnected (%d active)", clientCount)
-	}()
+	defer ws.removeClient(c)
 
+	pongWait := ws.pongWait
+	if pongWait <= 0 {
+		pongWait = defaultPongWait
+	}
 	c.conn.SetReadLimit(1 << 20) // 1MB
-	c.conn.SetReadDeadline(time.Now().Add(60 * 60 * time.Second))
+	c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		c.conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
 
 	for {
 		_, data, err := c.conn.ReadMessage()
 		if err != nil {
-			break
+			return
 		}
+		c.conn.SetReadDeadline(time.Now().Add(pongWait))
 
 		var env Envelope
 		if err := json.Unmarshal(data, &env); err != nil {
 			log.Printf("[web] could not parse ws message: %s", string(data))
+			ws.sendToClient(c, Envelope{Type: "error", Content: "invalid JSON message"})
 			continue
 		}
-
-		switch env.Type {
-		case "create_conversation":
-			title := strings.TrimSpace(env.Content)
-			if title == "" {
-				title = "New chat"
-			}
-			conv, err := CreateWebConversation(ws.db, title)
-			if err != nil {
-				ws.sendToClient(c, Envelope{Type: "error", Content: err.Error()})
-				continue
-			}
-			ws.BroadcastConversations()
-			ws.sendHistoryForConv(c, conv.ID)
-			// also broadcast created so clients can select it
-			ws.Broadcast(Envelope{Type: "conversation_created", ConversationID: conv.ID, Content: conv.Title})
-
-		case "list_conversations":
-			convs, _ := ListWebConversations(ws.db)
-			ws.sendConversations(c, convs)
-
-		case "select_conversation":
-			convID := strings.TrimSpace(env.ConversationID)
-			if convID == "" {
-				convID = strings.TrimSpace(env.Content)
-			}
-			if convID == "" {
-				continue
-			}
-			ws.sendHistoryForConv(c, convID)
-
-		case "delete_conversation":
-			convID := strings.TrimSpace(env.ConversationID)
-			if convID == "" {
-				convID = strings.TrimSpace(env.Content)
-			}
-			if convID == "" {
-				continue
-			}
-			ws.manager.CancelConversation(convID)
-			if err := DeleteWebConversation(ws.db, convID); err != nil {
-				ws.sendToClient(c, Envelope{Type: "error", Content: err.Error()})
-				continue
-			}
-			ws.Broadcast(Envelope{Type: "conversation_deleted", ConversationID: convID})
-			ws.BroadcastConversations()
-			// ensure at least one remains
-			convs, _ := ListWebConversations(ws.db)
-			if len(convs) == 0 {
-				nc, _ := CreateWebConversation(ws.db, "New chat")
-				ws.BroadcastConversations()
-				ws.Broadcast(Envelope{Type: "conversation_created", ConversationID: nc.ID, Content: nc.Title})
-			}
-
-		case "clear_conversation":
-			convID := strings.TrimSpace(env.ConversationID)
-			if convID == "" {
-				continue
-			}
-			if ws.manager.IsRunning(convID) {
-				ws.sendToClient(c, Envelope{Type: "error", Content: "Stop the current run before clearing this conversation.", ConversationID: convID})
-				continue
-			}
-			if _, err := GetWebConversation(ws.db, convID); err != nil {
-				ws.sendToClient(c, Envelope{Type: "error", Content: "conversation not found", ConversationID: convID})
-				continue
-			}
-			if err := SaveWebConversation(ws.db, convID, nil); err != nil {
-				ws.sendToClient(c, Envelope{Type: "error", Content: err.Error(), ConversationID: convID})
-				continue
-			}
-			ws.Broadcast(Envelope{Type: "conversation_cleared", ConversationID: convID})
-			ws.BroadcastConversations()
-
-		case "cancel_conversation":
-			convID := strings.TrimSpace(env.ConversationID)
-			if convID == "" {
-				continue
-			}
-			ws.manager.CancelConversation(convID)
-			ws.Broadcast(Envelope{Type: "status", Content: "Run cancelled.", ConversationID: convID})
-
-		case "rename_conversation":
-			convID := strings.TrimSpace(env.ConversationID)
-			title := strings.TrimSpace(env.Content)
-			if convID == "" || title == "" {
-				continue
-			}
-			_ = RenameWebConversation(ws.db, convID, title)
-			ws.BroadcastConversations()
-			ws.Broadcast(Envelope{Type: "conversation_updated", ConversationID: convID, Content: title})
-
-		case "chat_message":
-			if strings.TrimSpace(env.Content) == "" || strings.TrimSpace(env.ConversationID) == "" {
-				ws.sendToClient(c, Envelope{Type: "error", Content: "conversation_id and content required"})
-				continue
-			}
-			convID := strings.TrimSpace(env.ConversationID)
-			// verify exists
-			if _, err := GetWebConversation(ws.db, convID); err != nil {
-				ws.sendToClient(c, Envelope{Type: "error", Content: "conversation not found"})
-				continue
-			}
-			log.Printf("[web] ← user message conv=%s: %s", convID, env.Content)
-			ws.Broadcast(Envelope{Type: "user", Content: env.Content, ConversationID: convID})
-			// dispatch to per-conversation manager (parallel across convs, serial within conv)
-			go ws.manager.ProcessMessage(ws.ctx, convID, env.Content)
-
-		default:
-			log.Printf("[web] ignoring ws message type=%q", env.Type)
-		}
+		ws.handleClientEnvelope(c, env)
 	}
+}
+
+func (ws *WebServer) handleClientEnvelope(c *wsClient, env Envelope) {
+	baseCtx := ws.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
+	switch env.Type {
+	case "create_conversation":
+		title := strings.TrimSpace(env.Content)
+		if title == "" {
+			title = "New chat"
+		}
+		conv, err := CreateWebConversation(ws.db, title)
+		if err != nil {
+			ws.sendToClient(c, Envelope{Type: "error", Content: err.Error()})
+			return
+		}
+		ws.manager.PublishConversations()
+		ws.sendHistoryForConv(c, conv.ID)
+		ws.sendRunState(c, conv.ID)
+		// also broadcast created so clients can select it
+		ws.manager.Publish(Envelope{Type: "conversation_created", ConversationID: conv.ID, Content: conv.Title})
+
+	case "list_conversations":
+		convs, _ := ListWebConversations(ws.db)
+		if len(convs) == 0 {
+			if conv, err := CreateWebConversation(ws.db, "New chat"); err == nil {
+				convs = []WebConversation{conv}
+			}
+		}
+		ws.sendConversations(c, convs)
+
+	case "select_conversation":
+		convID := strings.TrimSpace(env.ConversationID)
+		if convID == "" {
+			convID = strings.TrimSpace(env.Content)
+		}
+		if convID == "" {
+			return
+		}
+		if _, err := GetWebConversation(ws.db, convID); err != nil {
+			ws.sendToClient(c, Envelope{Type: "error", Content: "conversation not found", ConversationID: convID})
+			return
+		}
+		ws.sendHistoryForConv(c, convID)
+		ws.sendRunState(c, convID)
+
+	case "delete_conversation":
+		convID := strings.TrimSpace(env.ConversationID)
+		if convID == "" {
+			convID = strings.TrimSpace(env.Content)
+		}
+		if convID == "" {
+			return
+		}
+		waitCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		_, err := ws.manager.StopAndWait(waitCtx, convID)
+		cancel()
+		if err != nil {
+			ws.sendToClient(c, Envelope{Type: "error", Content: "Could not stop the active run: " + err.Error(), ConversationID: convID})
+			return
+		}
+		if err := DeleteWebConversation(ws.db, convID); err != nil {
+			ws.manager.EndExclusive(convID)
+			ws.sendToClient(c, Envelope{Type: "error", Content: err.Error(), ConversationID: convID})
+			return
+		}
+		ws.manager.EndExclusive(convID)
+		ws.manager.Publish(Envelope{Type: "conversation_deleted", ConversationID: convID})
+		ws.manager.PublishConversations()
+		// ensure at least one remains
+		convs, _ := ListWebConversations(ws.db)
+		if len(convs) == 0 {
+			if nc, err := CreateWebConversation(ws.db, "New chat"); err == nil {
+				ws.manager.PublishConversations()
+				ws.manager.Publish(Envelope{Type: "conversation_created", ConversationID: nc.ID, Content: nc.Title})
+			}
+		}
+
+	case "clear_conversation":
+		convID := strings.TrimSpace(env.ConversationID)
+		if convID == "" {
+			return
+		}
+		if !ws.manager.TryBeginExclusive(convID) {
+			ws.sendToClient(c, Envelope{Type: "error", Content: "Stop the current run before clearing this conversation.", ConversationID: convID})
+			return
+		}
+		if _, err := GetWebConversation(ws.db, convID); err != nil {
+			ws.manager.EndExclusive(convID)
+			ws.sendToClient(c, Envelope{Type: "error", Content: "conversation not found", ConversationID: convID})
+			return
+		}
+		if err := SaveWebConversation(ws.db, convID, nil); err != nil {
+			ws.manager.EndExclusive(convID)
+			ws.sendToClient(c, Envelope{Type: "error", Content: err.Error(), ConversationID: convID})
+			return
+		}
+		ws.manager.EndExclusive(convID)
+		ws.manager.Publish(Envelope{Type: "conversation_cleared", ConversationID: convID})
+		ws.manager.PublishConversations()
+
+	case "cancel_conversation":
+		convID := strings.TrimSpace(env.ConversationID)
+		if convID == "" {
+			return
+		}
+		ws.manager.CancelConversation(convID)
+
+	case "rename_conversation":
+		convID := strings.TrimSpace(env.ConversationID)
+		title := strings.TrimSpace(env.Content)
+		if convID == "" || title == "" {
+			return
+		}
+		_ = RenameWebConversation(ws.db, convID, title)
+		ws.manager.PublishConversations()
+		ws.manager.Publish(Envelope{Type: "conversation_updated", ConversationID: convID, Content: title})
+
+	case "chat_message":
+		convID := strings.TrimSpace(env.ConversationID)
+		if strings.TrimSpace(env.Content) == "" || convID == "" {
+			ws.sendToClient(c, Envelope{Type: "error", Content: "conversation_id and content required"})
+			return
+		}
+		// verify exists
+		if _, err := GetWebConversation(ws.db, convID); err != nil {
+			ws.sendToClient(c, Envelope{Type: "error", Content: "conversation not found", ConversationID: convID})
+			return
+		}
+		msgID := strings.TrimSpace(env.ID)
+		if msgID == "" {
+			msgID = newWebID()
+		}
+		if err := ws.manager.Enqueue(baseCtx, convID, msgID, env.Content); err != nil {
+			envType := "error"
+			if err == ErrQueueFull {
+				envType = "queue_error"
+			}
+			ws.sendToClient(c, Envelope{Type: envType, Content: err.Error(), ConversationID: convID, ID: msgID})
+			return
+		}
+		log.Printf("[web] ← user message conv=%s: %s", convID, env.Content)
+
+	default:
+		log.Printf("[web] ignoring ws message type=%q", env.Type)
+	}
+}
+
+func (ws *WebServer) sendRunState(c *wsClient, convID string) {
+	running, depth := ws.manager.State(convID)
+	content := "idle"
+	if running {
+		content = "running"
+	}
+	ws.sendToClient(c, Envelope{Type: "run_state", Content: content, ConversationID: convID, QueueDepth: depth})
 }
 
 func (ws *WebServer) sendHistoryForConv(c *wsClient, convID string) {
 	params := LoadWebMessages(ws.db, convID)
 	env := Envelope{Type: "history", ConversationID: convID}
-	if params != nil && len(params) > 0 {
+	if len(params) > 0 {
 		jsonData, _ := json.Marshal(params)
 		env.Content = string(jsonData)
 	}
-	data, _ := json.Marshal(env)
-	select {
-	case c.send <- data:
-	case <-time.After(5 * time.Second):
-	}
+	ws.sendToClient(c, env)
 }
 
 func (ws *WebServer) sendConversations(c *wsClient, convs []WebConversation) {
-	env := Envelope{Type: "conversations", Conversations: convs}
-	data, _ := json.Marshal(env)
+	if convs == nil {
+		convs = []WebConversation{}
+	}
+	ws.sendToClient(c, Envelope{Type: "conversations", Conversations: convs})
+}
+
+func (ws *WebServer) trySendToClient(c *wsClient, data []byte) bool {
+	if c == nil {
+		return false
+	}
 	select {
 	case c.send <- data:
-	case <-time.After(5 * time.Second):
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
 	}
 }
 
 func (ws *WebServer) sendToClient(c *wsClient, env Envelope) {
-	data, _ := json.Marshal(env)
-	select {
-	case c.send <- data:
-	default:
+	if c == nil {
+		return
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return
+	}
+	if !ws.trySendToClient(c, data) {
+		// A full send buffer means this client is not keeping up. Drop the
+		// connection so it reconnects and resyncs from canonical history.
+		ws.removeClient(c)
+	}
+}
+
+func (ws *WebServer) removeClient(c *wsClient) {
+	if c == nil {
+		return
+	}
+	ws.mu.Lock()
+	_, existed := ws.clients[c]
+	if existed {
+		delete(ws.clients, c)
+	}
+	clientCount := len(ws.clients)
+	ws.mu.Unlock()
+	c.shutdown()
+	if existed {
+		log.Printf("[web] client disconnected (%d active)", clientCount)
+	}
+}
+
+// closeAllClients disconnects every websocket (used during server shutdown).
+// WebSocket connections are hijacked and are not closed by http.Server.Shutdown.
+func (ws *WebServer) closeAllClients() {
+	ws.mu.Lock()
+	clients := make([]*wsClient, 0, len(ws.clients))
+	for c := range ws.clients {
+		clients = append(clients, c)
+		delete(ws.clients, c)
+	}
+	ws.mu.Unlock()
+	for _, c := range clients {
+		c.shutdown()
 	}
 }
 
@@ -573,38 +665,29 @@ func (ws *WebServer) BroadcastConversations() {
 	ws.Broadcast(Envelope{Type: "conversations", Conversations: convs})
 }
 
-func (ws *WebServer) sendHistory(c *wsClient) {
-	// legacy: send history for most recent web conv
-	convs, _ := ListWebConversations(ws.db)
-	if len(convs) > 0 {
-		ws.sendHistoryForConv(c, convs[0].ID)
-		return
-	}
-	params := LoadConversation(ws.db, wsChannel)
-	env := Envelope{Type: "history"}
-	if params != nil {
-		jsonData, _ := json.Marshal(params)
-		env.Content = string(jsonData)
-	}
-	data, _ := json.Marshal(env)
-	select {
-	case c.send <- data:
-	case <-time.After(5 * time.Second):
-	}
-}
-
-// Broadcast sends an envelope to every connected client.
+// Broadcast sends an envelope to every connected client. Slow clients whose
+// send buffer is full are disconnected instead of silently losing events.
 func (ws *WebServer) Broadcast(env Envelope) {
 	data, err := json.Marshal(env)
 	if err != nil {
 		return
 	}
 	ws.mu.Lock()
-	defer ws.mu.Unlock()
+	var slow []*wsClient
 	for c := range ws.clients {
 		select {
 		case c.send <- data:
+		case <-c.done:
+			delete(ws.clients, c)
+			slow = append(slow, c)
 		default:
+			delete(ws.clients, c)
+			slow = append(slow, c)
 		}
+	}
+	ws.mu.Unlock()
+	for _, c := range slow {
+		log.Printf("[web] evicting slow client (send buffer full)")
+		c.shutdown()
 	}
 }

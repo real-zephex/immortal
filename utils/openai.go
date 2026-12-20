@@ -480,23 +480,28 @@ var (
 )
 
 func OpenAIManager(ctx context.Context, localMessages *[]openai.ChatCompletionMessageParamUnion) string {
-	return openAIManagerWithTools(ctx, localMessages, orchestratorTools)
+	response, _ := runModelLoop(ctx, localMessages, orchestratorTools, HookObserver())
+	return response
 }
 
 func OpenAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCompletionMessageParamUnion, tools []openai.ChatCompletionToolUnionParam) string {
-	return openAIManagerWithTools(ctx, localMessages, tools)
+	response, _ := runModelLoop(ctx, localMessages, tools, HookObserver())
+	return response
 }
 
-func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCompletionMessageParamUnion, tools []openai.ChatCompletionToolUnionParam) string {
+func runModelLoop(ctx context.Context, localMessages *[]openai.ChatCompletionMessageParamUnion, tools []openai.ChatCompletionToolUnionParam, observer *TurnObserver) (string, error) {
 	// maxToolIterations := 40
-	convID := GetWebConvID(ctx)
-
 	for {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+
+		modelName, _ := currentModel.Load().(string)
 		chatCompletion, err := openaiClient.Chat.Completions.New(
 			ctx,
 			openai.ChatCompletionNewParams{
 				Messages:          *localMessages,
-				Model:             currentModel.Load().(string),
+				Model:             modelName,
 				Tools:             tools,
 				ParallelToolCalls: openai.Bool(true),
 				ReasoningEffort:   "medium",
@@ -504,52 +509,46 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 		)
 		if err != nil {
 			if ctx.Err() != nil {
-				// Cancellation is user-initiated; report it as a state change,
-				// not as a model error.
-				if convID != "" && WebHook != nil {
-					WebHook.Broadcast(Envelope{Type: "status", Content: "Run cancelled.", ConversationID: convID})
-				}
-				return ""
+				// Cancellation is reported once by the turn runner.
+				return "", ctx.Err()
 			}
-			if PrintHook != nil {
-				PrintHook(fmt.Sprintf("[ERROR] %v\n", err))
-			} else {
-				DebugPrint("[ERROR] %v\n", err)
-			}
-			if convID != "" && WebHook != nil {
-				WebHook.Broadcast(Envelope{Type: "error", Content: fmt.Sprintf("%v", err), ConversationID: convID})
-			}
-			return ""
+			observer.emitError(err.Error())
+			return "", err
+		}
+		if len(chatCompletion.Choices) == 0 {
+			err := fmt.Errorf("model returned no choices")
+			observer.emitError(err.Error())
+			return "", err
 		}
 
-		msg := chatCompletion.Choices[0].Message.ToParam()
+		choice := chatCompletion.Choices[0]
+		msg := choice.Message.ToParam()
 		*localMessages = append(*localMessages, msg)
 
-		toolCalls := chatCompletion.Choices[0].Message.ToolCalls
+		toolCalls := choice.Message.ToolCalls
 
 		if len(toolCalls) == 0 {
-			return chatCompletion.Choices[0].Message.Content
+			return choice.Message.Content, nil
 		}
 
 		// Display intermediate content when there are tool calls
-		if IntermediateHook != nil && chatCompletion.Choices[0].Message.Content != "" {
-			IntermediateHook(chatCompletion.Choices[0].Message.Content)
-		}
-		if convID != "" && WebHook != nil && chatCompletion.Choices[0].Message.Content != "" {
-			WebHook.Broadcast(Envelope{Type: "intermediate", Content: chatCompletion.Choices[0].Message.Content, ConversationID: convID})
+		if choice.Message.Content != "" {
+			observer.emitIntermediate(choice.Message.Content)
 		}
 
 		DebugPrint("===Tool Calls===\n")
 		for _, tool := range toolCalls {
-			var toolArguments map[string]any
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 
-			err := json.Unmarshal([]byte(tool.Function.Arguments), &toolArguments)
-			if err != nil {
-				if PrintHook != nil {
-					PrintHook(fmt.Sprintf("[ERROR] parsing arguments: %v\n", err))
-				} else {
-					DebugPrint("[ERROR] parsing arguments: %v\n", err)
-				}
+			var toolArguments map[string]any
+			if err := json.Unmarshal([]byte(tool.Function.Arguments), &toolArguments); err != nil {
+				errText := fmt.Sprintf("parsing arguments: %v", err)
+				observer.emitError(errText)
+				toolResult := fmt.Sprintf("Error parsing arguments: %v", err)
+				observer.emitToolResult(tool.ID, tool.Function.Name, toolResult)
+				*localMessages = append(*localMessages, openai.ToolMessage(toolResult, tool.ID))
 				continue
 			}
 
@@ -557,32 +556,27 @@ func openAIManagerWithTools(ctx context.Context, localMessages *[]openai.ChatCom
 			summary := summarizeToolCall(toolName, toolArguments)
 			details := formatToolDetails(toolName, toolArguments)
 
-			if StatusHook != nil {
-				StatusHook(fmt.Sprintf("⚡ %s", summary))
-			}
-			if convID != "" && WebHook != nil {
-				WebHook.Broadcast(Envelope{Type: "status", Content: fmt.Sprintf("⚡ %s", summary), ConversationID: convID})
-			}
-			if PrintHook != nil {
-				PrintHook(fmt.Sprintf("TOOL:%s|||%s|||%s\n", toolName, summary, details))
-			}
-			if convID != "" && WebHook != nil {
-				WebHook.Broadcast(Envelope{Type: "tool_call", ID: tool.ID, Tool: toolName, Summary: summary, Details: details, ConversationID: convID})
-			}
+			observer.emitStatus(fmt.Sprintf("⚡ %s", summary))
+			observer.emitToolCall(tool.ID, toolName, summary, details)
 
-			toolResult, err := ExecuteTool(toolName, toolArguments)
+			toolResult, err := ExecuteToolContext(ctx, toolName, toolArguments)
+			if ctx.Err() != nil {
+				cancelledResult := "Tool cancelled."
+				if strings.TrimSpace(toolResult) != "" {
+					cancelledResult = truncateForUI(toolResult, 6000) + "\nTool cancelled."
+				}
+				observer.emitToolResult(tool.ID, toolName, cancelledResult)
+				return "", ctx.Err()
+			}
 			if err != nil {
 				toolResult = err.Error()
 			}
 
-			if convID != "" && WebHook != nil {
-				WebHook.Broadcast(Envelope{Type: "tool_result", ID: tool.ID, Tool: toolName, Content: truncateForUI(toolResult, 6000), ConversationID: convID})
-			}
+			observer.emitToolResult(tool.ID, toolName, toolResult)
 
 			*localMessages = append(*localMessages, openai.ToolMessage(toolResult, tool.ID))
 		}
 	}
-
 }
 
 func summarizeToolCall(name string, args map[string]any) string {

@@ -14,12 +14,10 @@ import (
 
 	bot "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/microcosm-cc/bluemonday"
-	"github.com/openai/openai-go/v3"
 	"github.com/russross/blackfriday/v2"
 )
 
 var telegramBot *bot.BotAPI
-var CurrentTelegramChatID int64
 
 const (
 	telegramFileURL       = "https://api.telegram.org"
@@ -180,41 +178,39 @@ func telegramConsumer(ctx context.Context, db *sql.DB, eventCh <-chan TelegramEv
 				return
 			}
 
-			CurrentTelegramChatID = event.ChatID
-
-			params := LoadConversation(db, event.Channel)
-			if params == nil {
-				params = make([]openai.ChatCompletionMessageParamUnion, 0, 100)
-				params = append(params, openai.SystemMessage(SystemPrompt))
-			}
-
-			var snap []openai.ChatCompletionMessageParamUnion
 			ephemeral := event.Type == TelegramScheduledTask
-
+			prompt := event.Payload
 			if ephemeral {
-				snap = make([]openai.ChatCompletionMessageParamUnion, len(params))
-				copy(snap, params)
-				snap = append(snap, openai.UserMessage("⏰ "+event.Payload))
-			} else {
-				params = append(params, openai.UserMessage(event.Payload))
+				prompt = "⏰ " + prompt
+			}
+			turnCtx := WithTelegramChatID(ctx, event.ChatID)
+			observer := &TurnObserver{
+				Error: func(msg string) {
+					DebugPrint("[TG] error chat=%d: %s\n", event.ChatID, msg)
+				},
+				Cancelled: func() {
+					DebugPrint("[TG] run cancelled chat=%d\n", event.ChatID)
+				},
+			}
+			result := RunTurn(turnCtx, TurnRequest{
+				ConversationID: event.Channel,
+				Prompt:         prompt,
+				Ephemeral:      ephemeral,
+				Tools:          TelegramTools,
+				Store:          NewChannelConversationStore(db, event.Channel),
+				Observer:       observer,
+			})
+			if result.Cancelled {
+				continue
 			}
 
-			messages := &params
-			if ephemeral {
-				messages = &snap
-			}
-
-			response := OpenAIManagerWithTools(ctx, messages, TelegramTools)
+			response := result.Response
 			if response == "" {
 				response = "I'm sorry, I couldn't process that request."
 			}
 
 			sendMessageToChatID(response, event.ChatID)
 			DebugPrint("[TG] Response sent to %d (%s)\n", event.ChatID, event.Type)
-
-			if !ephemeral {
-				SaveConversation(db, event.Channel, params)
-			}
 		}
 	}
 }

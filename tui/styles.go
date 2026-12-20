@@ -54,12 +54,12 @@ var (
 			Bold(true)
 
 	StatusActiveStyle = lipgloss.NewStyle().
-			Foreground(ColorYellow).
-			Bold(true)
+				Foreground(ColorYellow).
+				Bold(true)
 
 	StatusErrorStyle = lipgloss.NewStyle().
-			Foreground(ColorRed).
-			Bold(true)
+				Foreground(ColorRed).
+				Bold(true)
 
 	HeaderStyle = lipgloss.NewStyle().
 			Background(ColorMantle).
@@ -83,10 +83,10 @@ var (
 				Foreground(ColorMauve)
 
 	AssistantMsgStyle = lipgloss.NewStyle().
-			Foreground(ColorText).
-			Border(lipgloss.NormalBorder(), false, false, false, true).
-			BorderForeground(ColorMauve).
-			Padding(0, 0, 0, 1)
+				Foreground(ColorText).
+				Border(lipgloss.NormalBorder(), false, false, false, true).
+				BorderForeground(ColorMauve).
+				Padding(0, 0, 0, 1)
 
 	// Tool Executions & Logs
 	ToolTagStyle = lipgloss.NewStyle().
@@ -145,4 +145,44 @@ var (
 			Background(ColorSurface).
 			Bold(true).
 			Padding(0, 1)
+
+	ChatBadgeStyle = lipgloss.NewStyle().
+			Foreground(ColorBase).
+			Background(ColorCyan).
+			Bold(true).
+			Padding(0, 1)
+
+	MenuBoxStyle = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(ColorMauve).
+			Background(ColorMantle).
+			Padding(0, 2)
+
+	MenuTitleStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(ColorMauve)
+
+	MenuSectionStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(ColorOverlay)
+
+	MenuItemStyle = lipgloss.NewStyle().
+			Foreground(ColorText)
+
+	MenuSelectedStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(ColorBase).
+				Background(ColorMauve)
+
+	MenuHintStyle = lipgloss.NewStyle().
+			Foreground(ColorOverlay).
+			Italic(true)
+
+	MenuInputStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(ColorCyan)
+
+	MenuErrorStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(ColorRed)
 )

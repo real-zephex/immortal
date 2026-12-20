@@ -194,8 +194,21 @@ func ListWebConversations(db *sql.DB) ([]WebConversation, error) {
 }
 
 func DeleteWebConversation(db *sql.DB, id string) error {
-	_, err := db.Exec(`DELETE FROM web_conversations WHERE id=?`, id)
-	return err
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Explicitly remove messages as well as relying on ON DELETE CASCADE:
+	// SQLite foreign_keys is a per-connection pragma and may be off on pooled
+	// connections opened later.
+	if _, err := tx.Exec(`DELETE FROM web_messages WHERE conversation_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM web_conversations WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func RenameWebConversation(db *sql.DB, id, title string) error {
@@ -336,14 +349,27 @@ func SaveWebConversation(db *sql.DB, conversationID string, params []openai.Chat
 }
 
 func ClearWebConversations(db *sql.DB) error {
-	_, err := db.Exec(`DELETE FROM web_conversations`)
-	return err
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM web_messages`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM web_conversations`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func newWebID() string {
 	// use timestamp + random suffix without extra deps
 	return fmt.Sprintf("%d-%d", timeNowUnixNano(), randInt63())
 }
+
+// NewWebID returns a fresh identifier for conversations and queued messages.
+func NewWebID() string { return newWebID() }
 
 func migrateLegacyWebConversation(db *sql.DB) {
 	var cnt int

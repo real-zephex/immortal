@@ -27,6 +27,7 @@ type intermediateMsg string
 type statusMsg string
 type logMsg string
 type sendErrorMsg string
+type managerEventMsg struct{ env utils.Envelope }
 
 type entryKind int
 
@@ -41,6 +42,12 @@ const (
 type chatEntry struct {
 	kind entryKind
 	text string
+	id   string
+}
+
+type chatRunState struct {
+	running    bool
+	queueDepth int
 }
 
 const (
@@ -56,6 +63,7 @@ type tuiModel struct {
 	cancel     context.CancelFunc
 	eventsCh   chan<- utils.Event
 	responseCh <-chan string
+	manager    *utils.WebManager
 
 	viewport viewport.Model
 	textarea textarea.Model
@@ -70,6 +78,13 @@ type tuiModel struct {
 	history    []string
 	historyIdx int
 	aborted    bool
+
+	chats        []utils.WebConversation
+	activeChatID string
+	chatDrafts   map[string]string
+	chatRun      map[string]chatRunState
+	chatUnread   map[string]bool
+	menu         menuState
 
 	model *string
 }
@@ -93,8 +108,16 @@ func (m *tuiModel) headerView() string {
 		status = StatusIdleStyle.Render(" ● READY ")
 	}
 
-	left := lipgloss.JoinHorizontal(lipgloss.Center, logo, " ", model, " ", status)
-	right := SubtleStyle.Render("Alt+Enter: Newline │ Esc: Abort │ /help: Commands │ Ctrl+C: Exit")
+	leftParts := []string{logo, " ", model, " ", status}
+	if title := m.activeChatTitle(); title != "" {
+		label := " 💬 " + title + " "
+		if maxTitle := 22; len([]rune(label)) > maxTitle {
+			label = " 💬 " + string([]rune(title)[:min(18, len([]rune(title)))]) + "… "
+		}
+		leftParts = append(leftParts, " ", ChatBadgeStyle.Render(label))
+	}
+	left := lipgloss.JoinHorizontal(lipgloss.Center, leftParts...)
+	right := SubtleStyle.Render("Ctrl+P: Menu │ Esc: Stop │ /help: Commands")
 
 	// Drop the keyboard hint on narrow terminals so the header never wraps.
 	if lipgloss.Width(left)+lipgloss.Width(right)+1 > width {
@@ -149,10 +172,21 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		switch msg.String() {
-		case "ctrl+c":
+		if msg.String() == "ctrl+c" {
 			m.cancel()
 			return m, tea.Quit
+		}
+		if m.menu.mode != menuClosed {
+			if msg.String() == "ctrl+p" {
+				m.closeMenu()
+				return m, nil
+			}
+			return m, m.handleMenuKey(msg)
+		}
+		switch msg.String() {
+		case "ctrl+p":
+			m.openMenuMain()
+			return m, nil
 
 		case "up":
 			if m.textarea.Line() == 0 || m.textarea.LineCount() <= 1 {
@@ -190,16 +224,30 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 
 		case "esc":
+			if m.manager != nil && m.activeChatID != "" {
+				// Esc cancels only the active chat's run (and drops its queued
+				// messages); other chats keep running in the background.
+				running := m.manager.IsRunning(m.activeChatID)
+				if running || m.thinking {
+					m.aborted = true
+					m.pending = 0
+					m.thinking = false
+					m.statusText = ""
+					m.manager.CancelConversation(m.activeChatID)
+					m.resize(m.width, m.height)
+				}
+				return m, nil
+			}
 			if m.thinking {
 				m.aborted = true
 				m.pending = 0
 				m.thinking = false
-				m.resize(m.width, m.height)
 				m.statusText = ""
 				select {
 				case utils.AbortCh <- struct{}{}:
 				default:
 				}
+				m.resize(m.width, m.height)
 			}
 			return m, nil
 
@@ -225,126 +273,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.textarea.Reset()
 			m.adjustInputHeight()
 			m.addHistory(input)
-
-			if input == "/exit" || input == "/quit" {
-				m.cancel()
-				return m, tea.Quit
-			}
-
-			if strings.HasPrefix(input, "/model") {
-				newModel := strings.TrimSpace(strings.TrimPrefix(input, "/model"))
-				if newModel == "" {
-					m.addEntry(entryError, "Usage: /model <model-name>")
-					m.viewport.SetContent(m.renderContent())
-					m.viewport.GotoBottom()
-					m.resize(m.width, m.height)
-					return m, nil
-				}
-				utils.SetModel(newModel)
-				*m.model = newModel
-				m.addEntry(entryNotice, "\n"+StatusStyle.Render("Model changed to: "+newModel)+"\n")
-				m.viewport.SetContent(m.renderContent())
-				m.viewport.GotoBottom()
-				m.resize(m.width, m.height)
-				return m, nil
-			} else if strings.HasPrefix(input, "/") {
-				switch input {
-				// fmt.Fprintf(&sb, "\n%s\n", AssistantHeaderStyle.Render("✦ STORED MEMORIES"))
-				case "/help":
-					m.addEntry(entryNotice, formatHelpMenu())
-					m.viewport.SetContent(m.renderContent())
-					m.viewport.GotoBottom()
-					m.resize(m.width, m.height)
-					return m, nil
-				case "/clear":
-					utils.ClearConversations(m.db)
-					m.entries = nil
-					m.viewport.SetContent("")
-					m.viewport.GotoBottom()
-					m.statusText = "Conversation cleared"
-					m.resize(m.width, m.height)
-					return m, nil
-				case "/memories":
-					records, err := utils.ListMemories(m.ctx, m.db)
-					var content string
-					if err != nil {
-						content = ErrorMsgStyle.Render("Failed to load memories: " + err.Error())
-					} else if len(records) == 0 {
-						content = SubtleStyle.Render("No stored memories found.")
-					} else {
-						var sb strings.Builder
-						fmt.Fprintf(&sb, "\n%s\n", AssistantHeaderStyle.Render("✦ STORED MEMORIES"))
-						// sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ STORED MEMORIES") + "\n")
-						// sb.WriteString(SubtleStyle.Render("  Use full ID with memory_delete tool\n") + "\n")
-						fmt.Fprintf(&sb, "\n%s\n", SubtleStyle.Render("  Use full ID with memory_delete tool\n"))
-						for _, r := range records {
-							// sb.WriteString("  " + KeyBadgeStyle.Render(r.ID) + " " + r.Content + "\n")
-							fmt.Fprintf(&sb, "  %s %s\n", KeyBadgeStyle.Render(r.ID), r.Content)
-						}
-						content = sb.String()
-					}
-					m.addEntry(entryNotice, content+"\n")
-					m.viewport.SetContent(m.renderContent())
-					m.viewport.GotoBottom()
-					m.resize(m.width, m.height)
-					return m, nil
-				case "/tasks":
-					tasks := utils.ListLocalTasks()
-					var content string
-					if len(tasks) == 0 {
-						content = SubtleStyle.Render("No active scheduled tasks.")
-					} else {
-						var sb strings.Builder
-						sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ SCHEDULED TASKS") + "\n\n")
-						for _, t := range tasks {
-							repeatStr := "one-shot"
-							if t.Repeat {
-								repeatStr = "repeating"
-							}
-							fmt.Fprintf(&sb, "  %s %s (every %s, %s)\n",
-								KeyBadgeStyle.Render(t.ID),
-								t.Task,
-								t.Interval.String(),
-								repeatStr)
-						}
-						content = sb.String()
-					}
-					m.addEntry(entryNotice, content+"\n")
-					m.viewport.SetContent(m.renderContent())
-					m.viewport.GotoBottom()
-					m.resize(m.width, m.height)
-					return m, nil
-				case "/status":
-					var sb strings.Builder
-					sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ SYSTEM STATUS") + "\n\n")
-					sb.WriteString("  " + KeyBadgeStyle.Render("Model") + "        " + *m.model + "\n")
-					sb.WriteString("  " + KeyBadgeStyle.Render("Base URL") + "     https://openrouter.ai/api/v1\n")
-					fmt.Fprintf(&sb, "  %s     %d messages in current session\n", KeyBadgeStyle.Render("Messages"), len(m.entries))
-					tasks := utils.ListLocalTasks()
-					fmt.Fprintf(&sb, "  %s        %d active background tasks\n", KeyBadgeStyle.Render("Tasks"), len(tasks))
-					m.addEntry(entryNotice, sb.String()+"\n")
-					m.viewport.SetContent(m.renderContent())
-					m.viewport.GotoBottom()
-					m.resize(m.width, m.height)
-					return m, nil
-				default:
-					m.addEntry(entryError, "Unknown command: "+input)
-					m.viewport.SetContent(m.renderContent())
-					m.viewport.GotoBottom()
-					m.resize(m.width, m.height)
-					return m, nil
-				}
-			}
-
-			m.addEntry(entryUser, input)
-			m.viewport.SetContent(m.renderContent())
-			m.viewport.GotoBottom()
-
-			m.thinking = true
-			m.resize(m.width, m.height)
-			m.pending++
-			m.statusText = pendingStatus(m.pending)
-			return m, tea.Batch(m.spinner.Tick, sendUserMessage(m.ctx, m.eventsCh, input))
+			return m, m.submitInput(input)
 
 		default:
 			if !isTextInputKey(msg) {
@@ -356,6 +285,14 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 
+	case managerEventMsg:
+		wasThinking := m.thinking
+		m.handleManagerEvent(msg.env)
+		if !wasThinking && m.thinking {
+			cmds = append(cmds, m.spinner.Tick)
+		}
+		return m, tea.Batch(cmds...)
+
 	case intermediateMsg:
 		intermediateText := string(msg)
 		if intermediateText != "" {
@@ -366,6 +303,17 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case responseMsg:
+		if m.manager != nil {
+			// Background tasks (local scheduler / messages.txt) still arrive
+			// through the legacy response channel while chat runs use the
+			// shared conversation manager and its own event stream.
+			responseText := string(msg)
+			if responseText != "" {
+				m.addEntry(entryAssistant, responseText)
+				m.refreshViewport(true)
+			}
+			return m, waitForResponse(m.ctx, m.responseCh)
+		}
 		if m.aborted {
 			m.aborted = false
 			m.addEntry(entryNotice, SubtleStyle.Render("\n⏹ Task aborted.\n"))
@@ -529,6 +477,10 @@ func (m *tuiModel) View() string {
 		}
 	}
 
+	if m.menu.mode != menuClosed {
+		out = overlayModal(out, m.renderMenu(), width)
+	}
+
 	// Truncate (never wrap) any remaining over-wide lines so the terminal
 	// cannot reflow them and corrupt the alt-screen layout.
 	return truncateLines(out, width)
@@ -636,7 +588,7 @@ func looksLikeTerminalControlFragment(runes []rune) bool {
 	return strings.HasPrefix(fragment, "[M")
 }
 
-func RunTUI(ctx context.Context, cancel context.CancelFunc, db *sql.DB, eventsCh chan<- utils.Event, responseCh <-chan string, model *string) {
+func RunTUI(ctx context.Context, cancel context.CancelFunc, db *sql.DB, manager *utils.WebManager, eventsCh chan<- utils.Event, responseCh <-chan string, model *string) {
 	defer cancel()
 
 	ta := textarea.New()
@@ -677,33 +629,40 @@ func RunTUI(ctx context.Context, cancel context.CancelFunc, db *sql.DB, eventsCh
 		cancel:     cancel,
 		eventsCh:   eventsCh,
 		responseCh: responseCh,
+		manager:    manager,
 		textarea:   ta,
 		spinner:    s,
 		viewport:   vp,
 		model:      model,
 	}
+	m.initializeChats()
 
-	params := utils.LoadConversation(db, "default")
-	if params != nil {
-		for _, param := range params {
-			role, content := extractRoleContent(param)
-			if role == "" || content == "" {
-				continue
-			}
-			switch role {
-			case "user":
-				m.addEntry(entryUser, content)
-				m.addHistory(content)
-			case "assistant":
-				m.addEntry(entryAssistant, content)
-			}
-		}
+	var envCh <-chan utils.Envelope
+	var unsubscribeManager func()
+	if manager != nil {
+		envCh, unsubscribeManager = manager.Subscribe(1024)
+	}
+	if unsubscribeManager != nil {
+		defer unsubscribeManager()
 	}
 
-	m.viewport.SetContent(m.renderContent())
-	m.viewport.GotoBottom()
-
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+
+	if envCh != nil {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case env, ok := <-envCh:
+					if !ok {
+						return
+					}
+					p.Send(managerEventMsg{env: env})
+				}
+			}
+		}()
+	}
 
 	prevPrintHook := utils.PrintHook
 	prevStatusHook := utils.StatusHook
@@ -730,14 +689,21 @@ func RunTUI(ctx context.Context, cancel context.CancelFunc, db *sql.DB, eventsCh
 func formatHelpMenu() string {
 	var sb strings.Builder
 	sb.WriteString("\n" + AssistantHeaderStyle.Render("✦ IMMORTAL AGENT COMMANDS") + "\n\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("/menu") + "        " + SubtleStyle.Render("Open the on-screen command menu") + "\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("/new [title]") + " " + SubtleStyle.Render("Create and switch to a new chat") + "\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("/chats") + "        " + SubtleStyle.Render("Browse, switch, rename, or delete chats") + "\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("/rename") + "      " + SubtleStyle.Render("Rename the current chat") + "\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("/delete") + "      " + SubtleStyle.Render("Delete the current chat") + "\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("/clear") + "       " + SubtleStyle.Render("Clear current chat (/clear all for all chats)") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("/help") + "        " + SubtleStyle.Render("Show this help menu") + "\n")
-	sb.WriteString("  " + KeyBadgeStyle.Render("/clear") + "       " + SubtleStyle.Render("Clear conversation history & context") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("/memories") + "    " + SubtleStyle.Render("List long-term user memories stored in DB") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("/tasks") + "       " + SubtleStyle.Render("List active background scheduled tasks") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("/status") + "      " + SubtleStyle.Render("Show system status & session stats") + "\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("/model <name>") + " " + SubtleStyle.Render("Change the active model") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("/exit") + "        " + SubtleStyle.Render("Exit the application") + "\n\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("Ctrl+P") + "      " + SubtleStyle.Render("Open the command / chat menu") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("Alt+Enter") + "   " + SubtleStyle.Render("Insert line break in input box") + "\n")
-	sb.WriteString("  " + KeyBadgeStyle.Render("Esc") + "          " + SubtleStyle.Render("Abort active task or tool execution") + "\n")
+	sb.WriteString("  " + KeyBadgeStyle.Render("Esc") + "          " + SubtleStyle.Render("Stop the active chat run / drop its queued messages") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("↑ / ↓") + "        " + SubtleStyle.Render("Navigate prompt history / multiline cursor") + "\n")
 	sb.WriteString("  " + KeyBadgeStyle.Render("PgUp/Dn") + "      " + SubtleStyle.Render("Scroll conversation window") + "\n\n")
 	return sb.String()

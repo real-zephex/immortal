@@ -25,35 +25,51 @@ const (
 	URL_BASE      = "https://r.jina.ai"
 )
 
-var httpClient = &http.Client{
-	Timeout: 30 * time.Second,
-}
+var (
+	httpClient = &http.Client{
+		Timeout: 30 * time.Second,
+	}
+	// Overridable in tests.
+	webSearchBaseURL = WEB_BASE
+	urlFetchBaseURL  = URL_BASE
+	bashTimeout      = 30 * time.Second
+)
 
 func ExecuteTool(toolName string, args map[string]any) (string, error) {
+	return ExecuteToolContext(context.Background(), toolName, args)
+}
+
+func ExecuteToolContext(ctx context.Context, toolName string, args map[string]any) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	DebugPrint(
 		"Executing tool: %s with args: %v\n", toolName, args,
 	)
 	switch toolName {
 	case "bash_tool":
-		return executeBash(args)
+		return executeBash(ctx, args)
 	case "spawn_agents":
-		return executeSpawnAgents(args)
+		return executeSpawnAgents(ctx, args)
 	case "send_document_over_telegram":
-		return executeSendDocument(args)
+		return executeSendDocument(ctx, args)
 	case "send_image_over_telegram":
-		return executeSendImage(args)
+		return executeSendImage(ctx, args)
 	case "web_search":
-		return webSearch(args)
+		return webSearch(ctx, args)
 	case "url_fetch":
-		return urlSearch(args)
+		return urlSearch(ctx, args)
 	case "mail":
-		return executeMailHandler(args)
+		return executeMailHandler(ctx, args)
 	case "schedule_task":
-		return executeScheduleTask(args)
+		return executeScheduleTask(ctx, args)
 	case "cancel_task":
-		return executeCancelTask(args)
+		return executeCancelTask(ctx, args)
 	case "list_scheduled_tasks":
-		return executeListTasks(args)
+		return executeListTasks(ctx, args)
 	case "local_schedule_task":
 		return executeLocalScheduleTask(args)
 	case "local_cancel_task":
@@ -61,13 +77,13 @@ func ExecuteTool(toolName string, args map[string]any) (string, error) {
 	case "local_list_scheduled_tasks":
 		return executeLocalListTasks(args)
 	case "memory_add":
-		return executeMemoryAdd(args)
+		return executeMemoryAdd(ctx, args)
 	case "memory_view":
-		return executeMemoryView(args)
+		return executeMemoryView(ctx, args)
 	case "memory_update":
-		return executeMemoryUpdate(args)
+		return executeMemoryUpdate(ctx, args)
 	case "memory_delete":
-		return executeMemoryDelete(args)
+		return executeMemoryDelete(ctx, args)
 	default:
 		return "", fmt.Errorf("unknown tool: %s", toolName)
 	}
@@ -81,7 +97,7 @@ func getJinaKey() (string, error) {
 	return key, nil
 }
 
-func webSearch(args map[string]any) (string, error) {
+func webSearch(ctx context.Context, args map[string]any) (string, error) {
 	topic, _ := args["topic"].(string)
 	if topic == "" {
 		return "", fmt.Errorf("[ERROR] Please provide a topic for the web search")
@@ -92,7 +108,7 @@ func webSearch(args map[string]any) (string, error) {
 		return "", fmt.Errorf("[ERROR] Failed to get Jina API key: %w", err)
 	}
 
-	parseUrl, err := url.Parse(WEB_BASE)
+	parseUrl, err := url.Parse(webSearchBaseURL)
 	if err != nil {
 		return "", fmt.Errorf("[ERROR] Failed to parse web base URL: %w", err)
 	}
@@ -101,7 +117,7 @@ func webSearch(args map[string]any) (string, error) {
 	query.Set("q", topic)
 	parseUrl.RawQuery = query.Encode()
 
-	req, err := http.NewRequest("GET", parseUrl.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parseUrl.String(), nil)
 	if err != nil {
 		return "", fmt.Errorf("[ERROR] Failed to create request: %w", err)
 	}
@@ -113,17 +129,23 @@ func webSearch(args map[string]any) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOutputSize+1))
 	if err != nil {
 		return "", fmt.Errorf("[ERROR] Failed to read response body: %w", err)
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("[ERROR] Web search failed with status %s: %s", resp.Status, truncateForUI(string(body), 300))
+	}
 
+	if len(body) > maxOutputSize {
+		return string(body[:maxOutputSize]) + "\n... (truncated)", nil
+	}
 	return string(body), nil
 }
 
-func urlSearch(args map[string]any) (string, error) {
-	url, _ := args["url"].(string)
-	if url == "" {
+func urlSearch(ctx context.Context, args map[string]any) (string, error) {
+	rawURL, _ := args["url"].(string)
+	if rawURL == "" {
 		return "", fmt.Errorf("[ERROR] Please provide a URL for the search")
 	}
 
@@ -132,9 +154,9 @@ func urlSearch(args map[string]any) (string, error) {
 		return "", fmt.Errorf("[ERROR] Failed to get Jina API key: %w", err)
 	}
 
-	finalUrl := fmt.Sprintf("%s/%s", URL_BASE, url)
+	finalUrl := fmt.Sprintf("%s/%s", strings.TrimRight(urlFetchBaseURL, "/"), rawURL)
 
-	req, err := http.NewRequest("GET", finalUrl, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, finalUrl, nil)
 	if err != nil {
 		return "", fmt.Errorf("[ERROR] Failed to create request: %w", err)
 	}
@@ -148,11 +170,17 @@ func urlSearch(args map[string]any) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOutputSize+1))
 	if err != nil {
 		return "", fmt.Errorf("[ERROR] Failed to read response body: %w", err)
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("[ERROR] URL fetch failed with status %s: %s", resp.Status, truncateForUI(string(body), 300))
+	}
 
+	if len(body) > maxOutputSize {
+		return string(body[:maxOutputSize]) + "\n... (truncated)", nil
+	}
 	return string(body), nil
 }
 
@@ -174,7 +202,13 @@ func nonInteractiveEnv(overrides map[string]string) []string {
 	return out
 }
 
-func executeBash(args map[string]any) (string, error) {
+func executeBash(ctx context.Context, args map[string]any) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	command, _ := args["command"].(string)
 	reason, _ := args["reason"].(string)
 
@@ -182,12 +216,26 @@ func executeBash(args map[string]any) (string, error) {
 		return "", fmt.Errorf("[ERROR] Please make sure you are passing both the reason and command for this tool")
 	}
 
-	cmd := exec.Command("bash", "-c", command)
+	timeoutCtx, cancel := context.WithTimeout(ctx, bashTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(timeoutCtx, "bash", "-c", command)
 	// Setsid puts the command in a new session with no controlling terminal,
 	// so programs cannot open /dev/tty to prompt for passwords or draw over
 	// the TUI. It also creates a new process group (pgid == pid), so the
-	// timeout kill below still reaches every descendant.
+	// cancellation/timeout kill below reaches every descendant.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.Stdin = nil
 	cmd.Env = nonInteractiveEnv(map[string]string{
 		"TERM":                "dumb",
@@ -223,11 +271,6 @@ func executeBash(args map[string]any) (string, error) {
 	stdoutW.Close()
 	stderrW.Close()
 
-	// Kill entire process group on timeout
-	timer := time.AfterFunc(30*time.Second, func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	})
-
 	// Drain stdout and stderr concurrently so neither pipe can fill and
 	// deadlock the child while we are waiting on the other stream.
 	var stdoutBuf, stderrBuf bytes.Buffer
@@ -243,7 +286,8 @@ func executeBash(args map[string]any) (string, error) {
 	}()
 
 	waitErr := cmd.Wait()
-	timer.Stop()
+	cancelled := ctx.Err() != nil
+	timedOut := !cancelled && timeoutCtx.Err() != nil
 
 	// Force-close read ends to unblock io.Copy if a descendant kept them open
 	stdoutR.Close()
@@ -259,20 +303,33 @@ func executeBash(args map[string]any) (string, error) {
 	}
 
 	if waitErr != nil {
-		if output != "" {
+		if output != "" && !strings.HasSuffix(output, "\n") {
 			output += "\n"
 		}
-		output += fmt.Sprintf("--- error: %v", waitErr)
+		switch {
+		case cancelled:
+			output += "--- cancelled"
+		case timedOut:
+			output += fmt.Sprintf("--- timed out after %s", bashTimeout)
+		default:
+			output += fmt.Sprintf("--- error: %v", waitErr)
+		}
 	}
 
 	if len(output) > maxOutputSize {
 		output = output[:maxOutputSize] + "\n... (truncated)"
 	}
 
+	if cancelled {
+		return output, ctx.Err()
+	}
 	return output, nil
 }
 
-func executeSpawnAgents(args map[string]any) (string, error) {
+func executeSpawnAgents(ctx context.Context, args map[string]any) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	subAgentsRaw, ok := args["sub_agents"].([]any)
 	if !ok {
 		return "", fmt.Errorf("[ERROR] sub_agents must be an array")
@@ -311,6 +368,12 @@ func executeSpawnAgents(args map[string]any) (string, error) {
 	DebugPrint("[spawn_agents] launching %d sub-agents\n", len(tasks))
 
 	for _, t := range tasks {
+		if ctx.Err() != nil {
+			mu.Lock()
+			results[t.ID] = fmt.Sprintf("[Agent %d CANCELLED]", t.ID)
+			mu.Unlock()
+			continue
+		}
 		wg.Add(1)
 		go func(t subAgentTask) {
 			defer wg.Done()
@@ -322,10 +385,16 @@ func executeSpawnAgents(args map[string]any) (string, error) {
 				openai.UserMessage(t.Task),
 			}
 
-			output := openAIManagerWithTools(context.Background(), &subMessages, subAgentTools)
+			output, err := runModelLoop(ctx, &subMessages, subAgentTools, nil)
 
 			mu.Lock()
-			if output == "" {
+			if ctx.Err() != nil {
+				results[t.ID] = fmt.Sprintf("[Agent %d CANCELLED]", t.ID)
+				DebugPrint("[spawn_agents] agent %d cancelled\n", t.ID)
+			} else if err != nil {
+				results[t.ID] = fmt.Sprintf("[Agent %d FAILED]: %v", t.ID, err)
+				DebugPrint("[spawn_agents] agent %d finished: FAILED (%v)\n", t.ID, err)
+			} else if output == "" {
 				results[t.ID] = fmt.Sprintf("[Agent %d FAILED]: sub-agent returned empty response", t.ID)
 				DebugPrint("[spawn_agents] agent %d finished: FAILED (empty response)\n", t.ID)
 			} else {
@@ -338,6 +407,10 @@ func executeSpawnAgents(args map[string]any) (string, error) {
 
 	wg.Wait()
 
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+
 	DebugPrint("[spawn_agents] all %d sub-agents completed\n", len(tasks))
 
 	out := make([]string, 0, len(tasks))
@@ -347,47 +420,52 @@ func executeSpawnAgents(args map[string]any) (string, error) {
 	return strings.Join(out, "\n"), nil
 }
 
-func executeSendDocument(args map[string]any) (string, error) {
+func executeSendDocument(ctx context.Context, args map[string]any) (string, error) {
 	filepath, ok := args["filepath"].(string)
 	if !ok || strings.TrimSpace(filepath) == "" {
 		return "", fmt.Errorf("filepath must be a non-empty string")
 	}
 
-	if CurrentTelegramChatID <= 0 {
+	chatID := GetTelegramChatID(ctx)
+	if chatID <= 0 {
 		return "", fmt.Errorf("telegram chat id is not set - this tool only works when communicating over Telegram")
 	}
 
-	if err := sendDocument(CurrentTelegramChatID, filepath); err != nil {
+	if err := sendDocument(chatID, filepath); err != nil {
 		return "", fmt.Errorf("failed to send document: %v", err)
 	}
 
 	return fmt.Sprintf("Successfully sent document to Telegram: %s", filepath), nil
 }
 
-func executeSendImage(args map[string]any) (string, error) {
+func executeSendImage(ctx context.Context, args map[string]any) (string, error) {
 	filepath, ok := args["filepath"].(string)
 	if !ok || strings.TrimSpace(filepath) == "" {
 		return "", fmt.Errorf("filepath must be a non-empty string")
 	}
 
-	if CurrentTelegramChatID <= 0 {
+	chatID := GetTelegramChatID(ctx)
+	if chatID <= 0 {
 		return "", fmt.Errorf("telegram chat id is not set - this tool only works when communicating over Telegram")
 	}
 
-	if err := sendImage(CurrentTelegramChatID, filepath); err != nil {
+	if err := sendImage(chatID, filepath); err != nil {
 		return "", fmt.Errorf("failed to send image: %v", err)
 	}
 
 	return fmt.Sprintf("Successfully sent image to Telegram: %s", filepath), nil
 }
 
-func executeMailHandler(args map[string]any) (string, error) {
+func executeMailHandler(ctx context.Context, args map[string]any) (string, error) {
 	req, err := parseMailRequest(args)
 	if err != nil {
 		return "", err
 	}
 
-	res := executeMail(req)
+	res := executeMail(ctx, req)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	response := res.toToolResponse()
 
 	data, err := json.Marshal(response)
@@ -398,7 +476,7 @@ func executeMailHandler(args map[string]any) (string, error) {
 	return string(data), nil
 }
 
-func executeScheduleTask(args map[string]any) (string, error) {
+func executeScheduleTask(ctx context.Context, args map[string]any) (string, error) {
 	task, _ := args["task"].(string)
 	intervalStr, _ := args["interval"].(string)
 	repeat, _ := args["repeat"].(bool)
@@ -407,13 +485,18 @@ func executeScheduleTask(args map[string]any) (string, error) {
 		return "", fmt.Errorf("task and interval are required")
 	}
 
+	chatID := GetTelegramChatID(ctx)
+	if chatID <= 0 {
+		return "", fmt.Errorf("telegram chat id is not set")
+	}
+
 	interval, err := parseInterval(intervalStr)
 	if err != nil {
 		return "", fmt.Errorf("invalid interval '%s': %v", intervalStr, err)
 	}
 
-	channelKey := TelegramChannel(CurrentTelegramChatID)
-	id := AddTask(channelKey, CurrentTelegramChatID, task, interval, repeat)
+	channelKey := TelegramChannel(chatID)
+	id := AddTask(channelKey, chatID, task, interval, repeat)
 	if id == "" {
 		return "", fmt.Errorf("scheduler not initialized")
 	}
@@ -426,7 +509,7 @@ func executeScheduleTask(args map[string]any) (string, error) {
 	return fmt.Sprintf("Task scheduled [%s]: %s (%s)", id, task, repeatStr), nil
 }
 
-func executeCancelTask(args map[string]any) (string, error) {
+func executeCancelTask(_ context.Context, args map[string]any) (string, error) {
 	taskID, _ := args["task_id"].(string)
 	if taskID == "" {
 		return "", fmt.Errorf("task_id is required")
@@ -439,8 +522,12 @@ func executeCancelTask(args map[string]any) (string, error) {
 	return fmt.Sprintf("Task %s cancelled.", taskID), nil
 }
 
-func executeListTasks(_ map[string]any) (string, error) {
-	channelKey := TelegramChannel(CurrentTelegramChatID)
+func executeListTasks(ctx context.Context, _ map[string]any) (string, error) {
+	chatID := GetTelegramChatID(ctx)
+	if chatID <= 0 {
+		return "", fmt.Errorf("telegram chat id is not set")
+	}
+	channelKey := TelegramChannel(chatID)
 	tasks := ListTasks(channelKey)
 	return formatTaskList(tasks), nil
 }
@@ -490,20 +577,20 @@ func executeLocalListTasks(_ map[string]any) (string, error) {
 	return formatLocalTaskList(tasks), nil
 }
 
-func executeMemoryAdd(args map[string]any) (string, error) {
+func executeMemoryAdd(ctx context.Context, args map[string]any) (string, error) {
 	content, _ := args["content"].(string)
 	if strings.TrimSpace(content) == "" {
 		return "", fmt.Errorf("content is required")
 	}
-	record, err := AddMemory(context.Background(), DB, content)
+	record, err := AddMemory(ctx, DB, content)
 	if err != nil {
 		return "", fmt.Errorf("failed to store memory: %w", err)
 	}
 	return fmt.Sprintf("Stored memory [%s]: %s", record.ID, record.Content), nil
 }
 
-func executeMemoryView(_ map[string]any) (string, error) {
-	records, err := ListMemories(context.Background(), DB)
+func executeMemoryView(ctx context.Context, _ map[string]any) (string, error) {
+	records, err := ListMemories(ctx, DB)
 	if err != nil {
 		return "", fmt.Errorf("failed to list memories: %w", err)
 	}
@@ -517,24 +604,24 @@ func executeMemoryView(_ map[string]any) (string, error) {
 	return b.String(), nil
 }
 
-func executeMemoryUpdate(args map[string]any) (string, error) {
+func executeMemoryUpdate(ctx context.Context, args map[string]any) (string, error) {
 	id, _ := args["memory_id"].(string)
 	content, _ := args["content"].(string)
 	if id == "" || strings.TrimSpace(content) == "" {
 		return "", fmt.Errorf("memory_id and content are required")
 	}
-	if err := UpdateMemory(context.Background(), DB, id, content); err != nil {
+	if err := UpdateMemory(ctx, DB, id, content); err != nil {
 		return "", fmt.Errorf("failed to update memory: %w", err)
 	}
 	return fmt.Sprintf("Memory %s updated.", id), nil
 }
 
-func executeMemoryDelete(args map[string]any) (string, error) {
+func executeMemoryDelete(ctx context.Context, args map[string]any) (string, error) {
 	id, _ := args["memory_id"].(string)
 	if id == "" {
 		return "", fmt.Errorf("memory_id is required")
 	}
-	if err := DeleteMemory(context.Background(), DB, id); err != nil {
+	if err := DeleteMemory(ctx, DB, id); err != nil {
 		return "", fmt.Errorf("failed to delete memory: %w", err)
 	}
 	return fmt.Sprintf("Memory %s deleted.", id), nil
