@@ -1,10 +1,15 @@
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle, StyledText,
-    UnderlineStyle, div, prelude::*, px, rgb,
+    AnyElement, App, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle,
+    StyledText, UnderlineStyle, Window, div, prelude::*, px, rgb,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::theme::*;
+
+/// Callback invoked with the raw contents of a copied code block.
+pub type CopyHandler = Arc<dyn Fn(&str, &mut Window, &mut App) + 'static>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InlineStyle {
@@ -521,48 +526,66 @@ fn render_inlines(
     wrapper.child(styled_text).into_any_element()
 }
 
-fn render_blocks(blocks: &[Block], gap: f32) -> AnyElement {
+fn render_blocks(
+    blocks: &[Block],
+    gap: f32,
+    on_copy: Option<&CopyHandler>,
+    next_id: &mut usize,
+) -> AnyElement {
+    let children: Vec<AnyElement> = blocks
+        .iter()
+        .map(|block| render_block(block, on_copy, next_id))
+        .collect();
     div()
         .flex()
         .flex_col()
         .gap(px(gap))
         .w_full()
         .min_w_0()
-        .children(blocks.iter().map(render_block))
+        .children(children)
         .into_any_element()
 }
 
-fn render_list(ordered: bool, start: u64, items: &[Vec<Block>]) -> AnyElement {
-    let rows = items.iter().enumerate().map(|(index, blocks)| {
+fn render_list(
+    ordered: bool,
+    start: u64,
+    items: &[Vec<Block>],
+    on_copy: Option<&CopyHandler>,
+    next_id: &mut usize,
+) -> AnyElement {
+    let mut rows = Vec::new();
+    for (index, blocks) in items.iter().enumerate() {
         let marker = if ordered {
             format!("{}.", start + index as u64)
         } else {
             "•".to_string()
         };
-        div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(8.))
-            .w_full()
-            .child(
-                div()
-                    .w(px(16.))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_size(px(12.))
-                    .line_height(px(20.))
-                    .text_color(rgb(if ordered { TEXT_DIM } else { ACCENT_DIM }))
-                    .child(marker),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(render_blocks(blocks, 5.)),
-            )
-            .into_any_element()
-    });
+        rows.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.))
+                .w_full()
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(px(12.))
+                        .line_height(px(20.))
+                        .text_color(rgb(if ordered { TEXT_DIM } else { ACCENT_DIM }))
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_blocks(blocks, 5., on_copy, next_id)),
+                )
+                .into_any_element(),
+        );
+    }
 
     div()
         .flex()
@@ -574,7 +597,7 @@ fn render_list(ordered: bool, start: u64, items: &[Vec<Block>]) -> AnyElement {
         .into_any_element()
 }
 
-fn render_block(block: &Block) -> AnyElement {
+fn render_block(block: &Block, on_copy: Option<&CopyHandler>, next_id: &mut usize) -> AnyElement {
     match block {
         Block::Paragraph(spans) => render_inlines(spans, 13., 21., TEXT_SOFT, None),
         Block::Heading(level, spans) => {
@@ -597,21 +620,47 @@ fn render_block(block: &Block) -> AnyElement {
                 .border_1()
                 .border_color(rgb(BORDER_SOFT))
                 .overflow_hidden();
-            if let Some(lang) = lang {
+            if lang.is_some() || on_copy.is_some() {
+                let copy_button = on_copy.map(|handler| {
+                    let handler = Arc::clone(handler);
+                    let code_for_copy = code.clone();
+                    let id = *next_id;
+                    *next_id += 1;
+                    div()
+                        .id(("code-copy", id))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .text_size(px(9.5))
+                        .line_height(px(13.))
+                        .text_color(rgb(TEXT_DIM))
+                        .hover(|s| s.bg(rgb(BG_TOOL)).text_color(rgb(TEXT_SOFT)))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            handler(&code_for_copy, window, cx);
+                        })
+                        .child("Copy")
+                        .into_any_element()
+                });
                 container = container.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .w_full()
                         .px(px(10.))
-                        .py(px(5.))
+                        .py(px(4.))
                         .bg(rgb(0x141713))
                         .border_b_1()
                         .border_color(rgb(BORDER_SOFT))
                         .text_size(px(10.5))
+                        .line_height(px(15.))
                         .text_color(rgb(TEXT_DIM))
-                        .child(lang.clone()),
+                        .child(lang.clone().unwrap_or_else(|| "code".to_string()))
+                        .when(copy_button.is_some(), |el| {
+                            el.child(copy_button.unwrap())
+                        }),
                 );
             }
             container
@@ -638,7 +687,7 @@ fn render_block(block: &Block) -> AnyElement {
             ordered,
             start,
             items,
-        } => render_list(*ordered, *start, items),
+        } => render_list(*ordered, *start, items, on_copy, next_id),
         Block::Quote(blocks) => div()
             .flex()
             .flex_row()
@@ -657,7 +706,7 @@ fn render_block(block: &Block) -> AnyElement {
                     .flex_1()
                     .min_w_0()
                     .pl(px(4.))
-                    .child(render_blocks(blocks, 6.)),
+                    .child(render_blocks(blocks, 6., on_copy, next_id)),
             )
             .into_any_element(),
         Block::Rule => div()
@@ -724,7 +773,7 @@ fn render_block(block: &Block) -> AnyElement {
 }
 
 /// Render CommonMark/GFM content into native GPUI elements.
-pub fn markdown_view(text: &str) -> AnyElement {
+pub fn markdown_view(text: &str, on_copy: Option<CopyHandler>) -> AnyElement {
     let blocks = parse_markdown(text);
     if blocks.is_empty() {
         return div()
@@ -736,7 +785,8 @@ pub fn markdown_view(text: &str) -> AnyElement {
             .child(text.to_string())
             .into_any_element();
     }
-    render_blocks(&blocks, 9.)
+    let mut next_id = 0;
+    render_blocks(&blocks, 9., on_copy.as_ref(), &mut next_id)
 }
 
 #[cfg(test)]

@@ -1,12 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, ScrollHandle, SharedString, Window, WindowBounds, WindowOptions, div, prelude::*,
-    px, rgb, size,
+    AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size,
 };
 
-use crate::markdown::markdown_view;
+use crate::markdown::{CopyHandler, markdown_view};
 use crate::models::{EntryKind, MemoryRecord, TranscriptEntry, UiEvent, WebConversation};
 use crate::runtime::{AgentRuntime, Config};
 use crate::scheduler::{ScheduledTaskInfo, format_duration};
@@ -53,6 +54,9 @@ pub struct AppView {
     settings_api_key: String,
     rename_input: String,
     renaming_id: Option<String>,
+
+    caret_on: bool,
+    copied_entry: Option<usize>,
 
     transcript_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
@@ -111,6 +115,8 @@ impl AppView {
             settings_api_key: cfg.api_key,
             rename_input: String::new(),
             renaming_id: None,
+            caret_on: true,
+            copied_entry: None,
             transcript_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             panel_scroll: ScrollHandle::new(),
@@ -122,6 +128,23 @@ impl AppView {
             while let Ok(event) = event_rx.recv().await {
                 let updated = this.update(cx, |view, cx| {
                     view.handle_event(event);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Blink the text caret about twice per second.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let updated = this.update(cx, |view, cx| {
+                    view.caret_on = !view.caret_on;
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -344,6 +367,7 @@ impl AppView {
         self.running = running;
         self.queue_depth = queue_depth;
         self.status = None;
+        self.copied_entry = None;
         self.transcript_scroll.scroll_to_bottom();
     }
 
@@ -370,12 +394,14 @@ impl AppView {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let normalized = text.replace("\r\n", "\n");
                 self.target_mut().push_str(&normalized);
+                self.caret_on = true;
             }
             cx.notify();
             return;
         }
         if command && ks.key.eq_ignore_ascii_case("u") {
             self.target_mut().clear();
+            self.caret_on = true;
             cx.notify();
             return;
         }
@@ -388,6 +414,7 @@ impl AppView {
                 if self.input_target == InputTarget::Chat {
                     if mods.shift {
                         self.input.push('\n');
+                        self.caret_on = true;
                     } else {
                         self.submit(cx);
                     }
@@ -399,6 +426,7 @@ impl AppView {
             }
             "backspace" => {
                 self.target_mut().pop();
+                self.caret_on = true;
                 cx.notify();
                 return;
             }
@@ -414,6 +442,7 @@ impl AppView {
             "tab" => {
                 if self.input_target == InputTarget::Chat {
                     self.input.push_str("  ");
+                    self.caret_on = true;
                     cx.notify();
                 }
                 return;
@@ -424,6 +453,7 @@ impl AppView {
         if let Some(key_char) = &ks.key_char {
             if !key_char.is_empty() && !key_char.chars().any(|c| c.is_control()) {
                 self.target_mut().push_str(key_char);
+                self.caret_on = true;
                 cx.notify();
             }
         }
@@ -441,6 +471,7 @@ impl AppView {
         match self.runtime.enqueue(&active_id, &text) {
             Ok(_) => {
                 self.input.clear();
+                self.caret_on = true;
                 self.error_banner = None;
                 self.input_target = InputTarget::Chat;
             }
@@ -613,6 +644,24 @@ impl AppView {
         self.reload_tasks();
         self.runtime.emit(UiEvent::TasksChanged);
         cx.notify();
+    }
+
+    fn copy_entry(&mut self, idx: usize, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_entry = Some(idx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.copied_entry == Some(idx) {
+                    view.copied_entry = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -990,7 +1039,11 @@ impl AppView {
                                     .line_height(px(17.))
                                     .text_color(rgb(TEXT))
                                     .truncate()
-                                    .child(format!("{}▌", self.rename_input)),
+                                    .child(format!(
+                                        "{}{}",
+                                        self.rename_input,
+                                        if self.caret_on { "▌" } else { "" }
+                                    )),
                             )
                             .child(
                                 div()
@@ -1183,6 +1236,7 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.input = prompt.to_string();
                         this.input_target = InputTarget::Chat;
+                        this.caret_on = true;
                         cx.notify();
                     }))
                     .child(
@@ -1277,7 +1331,7 @@ impl AppView {
             .entries
             .iter()
             .enumerate()
-            .map(|(idx, entry)| entry_view(entry, idx, cx));
+            .map(|(idx, entry)| entry_view(entry, idx, self.copied_entry == Some(idx), cx));
 
         div()
             .id("transcript")
@@ -1307,10 +1361,29 @@ impl AppView {
         let show_caret = self.input_target == InputTarget::Chat;
         let input_text = if self.input.is_empty() {
             div()
-                .text_size(px(12.5))
-                .line_height(px(19.))
-                .text_color(rgb(TEXT_DIM))
-                .child(placeholder.to_string())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .rounded(px(1.))
+                        .bg(rgb(if show_caret && self.caret_on {
+                            ACCENT
+                        } else {
+                            BG_INPUT
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(19.))
+                        .text_color(rgb(TEXT_DIM))
+                        .child(placeholder.to_string()),
+                )
         } else {
             div()
                 .text_size(px(12.5))
@@ -1320,7 +1393,7 @@ impl AppView {
                 .child(format!(
                     "{}{}",
                     self.input,
-                    if show_caret { "▌" } else { "" }
+                    if show_caret && self.caret_on { "▌" } else { "" }
                 ))
         };
 
@@ -1375,6 +1448,7 @@ impl AppView {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.input_target = InputTarget::Chat;
+                                this.caret_on = true;
                                 cx.notify();
                             }))
                             .child(input_text),
@@ -1679,9 +1753,14 @@ impl AppView {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     this.input_target = target;
+                                    this.caret_on = true;
                                     cx.notify();
                                 }))
-                                .child(format!("{}{}", shown, if focused { "▌" } else { "" })),
+                                .child(format!(
+                                    "{}{}",
+                                    shown,
+                                    if focused && self.caret_on { "▌" } else { "" }
+                                )),
                         )
                         .into_any_element()
                 };
@@ -1871,7 +1950,12 @@ impl Render for AppView {
     }
 }
 
-fn entry_view(entry: &TranscriptEntry, idx: usize, cx: &mut Context<AppView>) -> AnyElement {
+fn entry_view(
+    entry: &TranscriptEntry,
+    idx: usize,
+    copied: bool,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
     match entry.kind {
         EntryKind::User => div()
             .flex()
@@ -1894,49 +1978,81 @@ fn entry_view(entry: &TranscriptEntry, idx: usize, cx: &mut Context<AppView>) ->
                     .child(entry.text.clone()),
             )
             .into_any_element(),
-        EntryKind::Assistant => div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .size(px(17.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.))
-                            .bg(rgb(ACCENT_BG))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .text_size(px(9.))
-                            .line_height(px(11.))
-                            .text_color(rgb(ACCENT))
-                            .child("✦"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .line_height(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT))
-                            .child("Immortal"),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(markdown_view(&entry.text)),
-            )
-            .into_any_element(),
+        EntryKind::Assistant => {
+            let copy_text = entry.text.clone();
+            let copy_handler: CopyHandler = Arc::new(|text, _window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .size(px(17.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.))
+                                        .bg(rgb(ACCENT_BG))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .text_size(px(9.))
+                                        .line_height(px(11.))
+                                        .text_color(rgb(ACCENT))
+                                        .child("✦"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child("Immortal"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("copy-msg", idx))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .text_size(px(10.))
+                                .line_height(px(14.))
+                                .text_color(rgb(if copied { ACCENT } else { TEXT_DIM }))
+                                .hover(|s| s.bg(rgb(BG_CARD)).text_color(rgb(TEXT_SOFT)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.copy_entry(idx, copy_text.clone(), cx);
+                                }))
+                                .child(if copied { "✓ Copied" } else { "Copy" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(markdown_view(&entry.text, Some(copy_handler))),
+                )
+                .into_any_element()
+        }
         EntryKind::Intermediate => div()
             .w_full()
             .pl(px(10.))
